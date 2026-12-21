@@ -3,6 +3,30 @@
 All notable changes to `laravel-mqtt-rs` are documented here. This project follows
 [Semantic Versioning](https://semver.org/); before 1.0, minor versions may break the API.
 
+## [0.4.1] - 2026-12-21
+
+Fixes to the shared publishing connection added in 0.3.0, found by an independent QA pass.
+Upgrade from 0.3.0 or 0.4.0.
+
+### Fixed
+- **Wrong results after a dropped connection.** When the connection dropped with publishes in
+  flight, rumqttc reconnected and silently discarded them, and later publishes could be reported
+  as sent when they weren't (or the other way round). A connection is now never reconnected in
+  place: when it drops, every publish waiting on it fails at once, saying whether the message was
+  sent, and the next publish opens a new connection.
+- **A broker that rejected QoS 2 publishes could block the connection for good.** rumqttc doesn't
+  free its slot when a broker rejects a QoS 2 publish at PUBREC; after about 20 rejections (with
+  Mosquitto's defaults) nothing else could be sent. The connection is now replaced before it
+  fills up.
+- **Publishes could wait well past the timeout** when many were queued (one test waited 120 s
+  with a 1 s timeout). The timeout now covers connecting, queueing and the acknowledgement.
+- **A broker DISCONNECT** now fails the waiting publishes straight away instead of after the
+  timeout.
+- **A QoS 1 or 2 message just over the broker's size limit** passed the size check (its 2-byte
+  packet id wasn't counted), then was never sent and timed out. It's now refused up front.
+- **Mixing QoS 0 with QoS 1 or 2 publishes was up to 14× slower** than either alone, because
+  Nagle's algorithm held small packets back. TCP_NODELAY is now set on every connection.
+
 ## [0.4.0] - 2026-12-21
 
 ### Added

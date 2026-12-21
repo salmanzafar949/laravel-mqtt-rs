@@ -577,16 +577,10 @@ struct Publishers(Mutex<HashMap<String, Arc<Publisher>>>);
 
 impl Publishers {
     fn get(&self, name: &str, settings: &crate::ConnectionConfig) -> Result<Arc<Publisher>> {
-        let mut publishers = lock(&self.0);
-
-        if let Some(publisher) = publishers.get(name)
-            && !publisher.is_stopped()
-        {
-            return Ok(Arc::clone(publisher));
-        }
-
-        let publisher = Publisher::start(settings)?;
-        publishers.insert(name.to_owned(), Arc::clone(&publisher));
+        let publisher = lock(&self.0)
+            .entry(name.to_owned())
+            .or_insert_with(|| Arc::new(Publisher::new(settings)))
+            .clone();
 
         Ok(publisher)
     }

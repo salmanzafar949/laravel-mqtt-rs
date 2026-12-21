@@ -672,3 +672,222 @@ async fn an_oversized_message_fails_without_disturbing_other_publishes() {
             .unwrap();
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_cut_mid_burst_never_reports_an_undelivered_message_as_sent() {
+    require_broker!();
+    let proxy = Proxy::start().await;
+    let publisher = mqtt(proxy.config());
+    // The subscriber connects directly, so the cut doesn't touch it.
+    let topic = unique("cut");
+    let mut subscription = mqtt(plain())
+        .subscribe([format!("{topic}/#")])
+        .qos(QoS::AtLeastOnce)
+        .await
+        .unwrap();
+
+    let publishes: Vec<_> = (0..400)
+        .map(|i| {
+            let publisher = publisher.clone();
+            let topic = topic.clone();
+            tokio::spawn(async move {
+                publisher
+                    .publish(format!("{topic}/{i}"), format!("{i}"))
+                    .qos(QoS::AtLeastOnce)
+                    .await
+                    .map(|()| i)
+            })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    proxy.cut();
+
+    let mut sent = std::collections::BTreeSet::new();
+    for publish in publishes {
+        if let Ok(i) = publish.await.unwrap() {
+            sent.insert(i);
+        }
+    }
+
+    // Publishing carries on, on a new connection.
+    for i in 400..420 {
+        publisher
+            .publish(format!("{topic}/{i}"), format!("{i}"))
+            .qos(QoS::AtLeastOnce)
+            .await
+            .unwrap();
+        sent.insert(i);
+    }
+
+    // Every publish reported as sent was delivered.
+    let mut received = std::collections::BTreeSet::new();
+    while !sent.is_subset(&received) {
+        let message = tokio::time::timeout(Duration::from_secs(3), subscription.recv())
+            .await
+            .unwrap_or_else(|_| {
+                let missing: Vec<_> = sent.difference(&received).take(10).collect();
+                panic!("reported as sent but never delivered: {missing:?}")
+            })
+            .unwrap();
+        received.insert(message.text().unwrap().parse::<usize>().unwrap());
+    }
+    subscription.disconnect().await;
+}
+
+#[tokio::test]
+async fn messages_at_the_size_limit_are_sent_or_refused_never_lost() {
+    require_broker!();
+    let Some(port) = env_port("MQTT_E2E_SMALL_PORT") else {
+        return;
+    };
+    let mut small = plain();
+    small.port = port;
+    small.timeout = Duration::from_secs(2);
+    let mqtt = mqtt(small);
+    let topic = unique("limit");
+
+    for qos in [QoS::AtMostOnce, QoS::AtLeastOnce, QoS::ExactlyOnce] {
+        let (mut accepted, mut refused) = (0, 0);
+
+        for size in 3950..4110 {
+            match mqtt.publish(&topic, vec![b'x'; size]).qos(qos).await {
+                Ok(()) => accepted += 1,
+                Err(error) => {
+                    assert!(
+                        error.to_string().contains("accepts at most"),
+                        "{size} bytes at {qos:?}: {error}"
+                    );
+                    refused += 1;
+                }
+            }
+        }
+
+        assert!(
+            accepted > 0 && refused > 0,
+            "{accepted} sent, {refused} refused"
+        );
+        mqtt.publish(&topic, "after").qos(qos).await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rejected_qos_2_publishes_do_not_block_the_connection() {
+    require_broker!();
+    // The small broker denies `forbidden/#` (an ACL), so it rejects those publishes at PUBREC.
+    let Some(port) = env_port("MQTT_E2E_SMALL_PORT") else {
+        return;
+    };
+    let mut small = plain();
+    small.port = port;
+    small.timeout = Duration::from_secs(2);
+    let mqtt = mqtt(small);
+    let topic = unique("allowed");
+
+    for i in 0..60 {
+        let error = mqtt
+            .publish("forbidden/qos2", format!("{i}"))
+            .qos(QoS::ExactlyOnce)
+            .await
+            .expect_err("the broker should reject it");
+        assert!(error.to_string().contains("NotAuthorized"), "{error}");
+    }
+
+    let started = Instant::now();
+    for i in 0..30 {
+        mqtt.publish(&topic, format!("{i}"))
+            .qos(QoS::ExactlyOnce)
+            .await
+            .unwrap();
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "took {:?}",
+        started.elapsed()
+    );
+}
+
+/// A server that accepts MQTT connections, then reads (and ignores) everything; `respond`
+/// decides what it writes after the CONNACK.
+async fn fake_broker(respond: &'static [u8]) -> ConnectionConfig {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut buffer = vec![0u8; 64 * 1024];
+                let _ = socket.read(&mut buffer).await;
+                socket
+                    .write_all(&[0x20, 0x03, 0x00, 0x00, 0x00])
+                    .await
+                    .unwrap();
+                let mut responded = false;
+                while let Ok(read) = socket.read(&mut buffer).await {
+                    if read == 0 {
+                        return;
+                    }
+                    if !responded && !respond.is_empty() {
+                        responded = true;
+                        let _ = socket.write_all(respond).await;
+                    }
+                }
+            });
+        }
+    });
+
+    let mut connection = ConnectionConfig::new("127.0.0.1");
+    connection.port = port;
+    connection
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn many_unacknowledged_publishes_all_time_out_on_time() {
+    require_broker!();
+    let mut connection = fake_broker(&[]).await;
+    connection.timeout = Duration::from_secs(1);
+    let mqtt = mqtt(connection);
+
+    let started = Instant::now();
+    let publishes: Vec<_> = (0..600)
+        .map(|i| {
+            let mqtt = mqtt.clone();
+            tokio::spawn(async move {
+                mqtt.publish("t", format!("{i}"))
+                    .qos(QoS::AtLeastOnce)
+                    .await
+            })
+        })
+        .collect();
+
+    for publish in publishes {
+        assert!(publish.await.unwrap().is_err());
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "took {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn a_broker_disconnect_fails_the_publish_at_once() {
+    require_broker!();
+    // DISCONNECT, reason 0x80 (unspecified error), no properties.
+    let mut connection = fake_broker(&[0xE0, 0x02, 0x80, 0x00]).await;
+    connection.timeout = Duration::from_secs(5);
+
+    let started = Instant::now();
+    let error = mqtt(connection)
+        .publish("t", "m")
+        .qos(QoS::AtLeastOnce)
+        .await
+        .expect_err("the broker disconnected");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "took {:?}",
+        started.elapsed()
+    );
+    assert!(error.to_string().contains("may or may not"), "{error}");
+}

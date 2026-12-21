@@ -94,13 +94,18 @@ mqtt.publish("orders/created", serde_json::to_vec(&order)?)
 Publishes share one connection per broker, opened on the first publish and kept open (with a
 clean session, a random client id and no Last Will). Many publishes can be in flight on it at
 once, and each call waits only for its own acknowledgement, so publishing is fast even over TLS.
-If the connection drops, the next publish reconnects; if the broker is down, the publish fails
-straight away instead of waiting out the timeout.
+If the broker is down, a publish fails straight away instead of waiting out the timeout.
 
-A publish fails if the broker doesn't acknowledge it within `MQTT_TIMEOUT` seconds. A message
-larger than the broker accepts is refused before it's sent. A publish that timed out may still
-reach the broker later, once the connection recovers, so a retry can deliver it twice; QoS 1
-allows duplicates anyway.
+When the connection drops, or the broker disconnects, every publish waiting on it fails at once,
+and the next publish opens a new connection. Nothing is resent on the new connection, so the
+error says what happened: "wasn't sent" means the message never left, and "may or may not have
+been delivered" means it was sent but not acknowledged. A publish that returns `Ok` was
+acknowledged by the broker (or, at QoS 0, written to the connection).
+
+A publish fails if the broker doesn't acknowledge it within `MQTT_TIMEOUT` seconds, including
+any time spent connecting or waiting behind other publishes. A message larger than the broker
+accepts is refused before it's sent. A publish that timed out may still reach the broker, so a
+retry can deliver it twice; QoS 1 allows duplicates anyway.
 
 ### Queued publishing
 

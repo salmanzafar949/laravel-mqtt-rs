@@ -74,13 +74,16 @@ jobs:
           listener 1883 127.0.0.1
           allow_anonymous true
           CONF
-          # A broker with a packet-size limit, for the oversized-message test.
+          # A broker with a packet-size limit, for the oversized-message tests, that also
+          # denies `forbidden/#`, for the rejected-publish test.
           cat > "$M/small.conf" <<'CONF'
           log_dest stdout
           listener 1890 127.0.0.1
           allow_anonymous true
           max_packet_size 4096
+          acl_file /mosquitto/config/small.acl
           CONF
+          printf 'topic readwrite #\ntopic deny forbidden/#\n' > "$M/small.acl"
           cat > "$M/secure.conf" <<'CONF'
           per_listener_settings true
           log_dest stdout

@@ -367,6 +367,11 @@ impl ConnectionConfig {
         options.set_max_packet_size(Some(MAX_PACKET_SIZE));
         // Whole seconds only; round up so our own (exact) timeout fires first.
         options.set_connection_timeout(self.timeout.as_secs_f64().ceil().max(1.0) as u64);
+        // Without TCP_NODELAY, Nagle's algorithm holds small packets back while earlier ones
+        // await a TCP ack, which stalls a mix of QoS 0 and QoS 1/2 publishes.
+        let mut network = rumqttc::NetworkOptions::new();
+        network.set_tcp_nodelay(true);
+        options.set_network_options(network);
         // rumqttc sizes its in-flight table for 65,535 messages (~13 MB) unless told otherwise.
         options.set_outgoing_inflight_upper_limit(OUTGOING_INFLIGHT);
         // Subscribers acknowledge a message once the application is done with it.
