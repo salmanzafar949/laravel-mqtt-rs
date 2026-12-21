@@ -1,0 +1,78 @@
+//! The queued publish behind `PendingPublish::queue`.
+
+use laravel::Result;
+use laravel::container::Inject;
+use laravel::queue::{Queueable, job};
+
+use crate::{Message, Mqtt, QoS};
+
+/// Publishes a message from a queue worker. Dispatched by `mqtt.publish(..).queue()`.
+///
+/// A failed publish returns an error, so the queue retries the job and records it as failed
+/// once it runs out of attempts.
+#[derive(Queueable)]
+pub struct PublishMqttMessage {
+    pub connection: Option<String>,
+    pub topic: String,
+    pub payload: Vec<u8>,
+    pub qos: u8,
+    pub retain: bool,
+    pub user_properties: Vec<(String, String)>,
+    pub content_type: Option<String>,
+    pub response_topic: Option<String>,
+    pub correlation_data: Option<Vec<u8>>,
+    pub expiry_seconds: Option<u32>,
+}
+
+impl PublishMqttMessage {
+    pub(crate) fn from_message(connection: Option<String>, message: &Message) -> Self {
+        Self {
+            connection,
+            topic: message.topic.clone(),
+            payload: message.payload.to_vec(),
+            qos: message.qos.level(),
+            retain: message.retain,
+            user_properties: message.user_properties.clone(),
+            content_type: message.content_type.clone(),
+            response_topic: message.response_topic.clone(),
+            correlation_data: message.correlation_data.as_ref().map(|data| data.to_vec()),
+            expiry_seconds: message.expiry_seconds,
+        }
+    }
+}
+
+#[job]
+impl PublishMqttMessage {
+    async fn handle(self, mqtt: Inject<Mqtt>) -> Result<()> {
+        let mut publish = mqtt
+            .publish(self.topic, self.payload)
+            .qos(QoS::try_from(self.qos)?)
+            .retain(self.retain);
+
+        if let Some(connection) = self.connection {
+            publish = publish.on(connection);
+        }
+
+        for (key, value) in self.user_properties {
+            publish = publish.user_property(key, value);
+        }
+
+        if let Some(content_type) = self.content_type {
+            publish = publish.content_type(content_type);
+        }
+
+        if let Some(topic) = self.response_topic {
+            publish = publish.response_topic(topic);
+        }
+
+        if let Some(data) = self.correlation_data {
+            publish = publish.correlation_data(data);
+        }
+
+        if let Some(seconds) = self.expiry_seconds {
+            publish = publish.expires_in(std::time::Duration::from_secs(u64::from(seconds)));
+        }
+
+        publish.await
+    }
+}

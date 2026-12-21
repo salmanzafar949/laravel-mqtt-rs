@@ -1,0 +1,408 @@
+//! Connection settings, read from `MQTT_*` environment variables.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::PathBuf;
+use std::str::FromStr;
+use std::time::Duration;
+
+use laravel::config::Env;
+use laravel::{Error, Result};
+use rumqttc::Transport;
+use rumqttc::v5::MqttOptions;
+use rumqttc::v5::mqttbytes::v5::LastWill as WireLastWill;
+use serde::{Deserialize, Serialize};
+
+use crate::topic::validate_topic;
+
+/// The largest packet MQTT can carry (a 4-byte remaining length plus the fixed header).
+const MAX_PACKET_SIZE: u32 = 268_435_460;
+
+/// MQTT quality of service.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+pub enum QoS {
+    /// QoS 0: fire and forget.
+    #[default]
+    AtMostOnce,
+    /// QoS 1: acknowledged by the broker, may arrive more than once.
+    AtLeastOnce,
+    /// QoS 2: delivered exactly once.
+    ExactlyOnce,
+}
+
+impl QoS {
+    /// The QoS level as a number: 0, 1 or 2.
+    pub fn level(self) -> u8 {
+        match self {
+            Self::AtMostOnce => 0,
+            Self::AtLeastOnce => 1,
+            Self::ExactlyOnce => 2,
+        }
+    }
+
+    pub(crate) fn to_rumqttc(self) -> rumqttc::v5::mqttbytes::QoS {
+        match self {
+            Self::AtMostOnce => rumqttc::v5::mqttbytes::QoS::AtMostOnce,
+            Self::AtLeastOnce => rumqttc::v5::mqttbytes::QoS::AtLeastOnce,
+            Self::ExactlyOnce => rumqttc::v5::mqttbytes::QoS::ExactlyOnce,
+        }
+    }
+
+    pub(crate) fn from_rumqttc(qos: rumqttc::v5::mqttbytes::QoS) -> Self {
+        match qos {
+            rumqttc::v5::mqttbytes::QoS::AtMostOnce => Self::AtMostOnce,
+            rumqttc::v5::mqttbytes::QoS::AtLeastOnce => Self::AtLeastOnce,
+            rumqttc::v5::mqttbytes::QoS::ExactlyOnce => Self::ExactlyOnce,
+        }
+    }
+}
+
+impl TryFrom<u8> for QoS {
+    type Error = Error;
+
+    fn try_from(level: u8) -> Result<Self> {
+        match level {
+            0 => Ok(Self::AtMostOnce),
+            1 => Ok(Self::AtLeastOnce),
+            2 => Ok(Self::ExactlyOnce),
+            _ => Err(Error::msg(format!(
+                "MQTT QoS must be 0, 1 or 2, not {level}"
+            ))),
+        }
+    }
+}
+
+/// Parses `0`, `1` or `2`, so `MQTT_QOS=3` stops the application from starting.
+impl FromStr for QoS {
+    type Err = String;
+
+    fn from_str(value: &str) -> std::result::Result<Self, String> {
+        match value.trim() {
+            "0" => Ok(Self::AtMostOnce),
+            "1" => Ok(Self::AtLeastOnce),
+            "2" => Ok(Self::ExactlyOnce),
+            other => Err(format!("expected 0, 1 or 2, got `{other}`")),
+        }
+    }
+}
+
+impl fmt::Display for QoS {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.level())
+    }
+}
+
+/// Every broker connection, keyed by name.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct MqttConfig {
+    /// The connection used when none is named (`MQTT_CONNECTION`, default `default`).
+    pub default: String,
+    /// The connections. `default` is read from the `MQTT_*` variables; add more in code.
+    pub connections: BTreeMap<String, ConnectionConfig>,
+}
+
+impl MqttConfig {
+    /// A configuration with one connection, `default`.
+    pub fn new(default: ConnectionConfig) -> Self {
+        Self {
+            default: "default".to_owned(),
+            connections: BTreeMap::from([("default".to_owned(), default)]),
+        }
+    }
+
+    /// Add (or replace) a named connection.
+    pub fn with_connection(
+        mut self,
+        name: impl Into<String>,
+        connection: ConnectionConfig,
+    ) -> Self {
+        self.connections.insert(name.into(), connection);
+        self
+    }
+
+    /// Read the `default` connection from the environment.
+    pub fn from_env(env: &Env) -> Self {
+        Self {
+            default: env
+                .get("MQTT_CONNECTION")
+                .unwrap_or_else(|| "default".to_owned()),
+            connections: BTreeMap::from([("default".to_owned(), ConnectionConfig::from_env(env))]),
+        }
+    }
+
+    /// The connection called `name` (or the default one) and its name.
+    pub fn connection<'a>(
+        &'a self,
+        name: Option<&'a str>,
+    ) -> Result<(&'a str, &'a ConnectionConfig)> {
+        let name = name.unwrap_or(&self.default);
+
+        self.connections
+            .get(name)
+            .map(|connection| (name, connection))
+            .ok_or_else(|| {
+                let hint = if name == self.default {
+                    " Check MQTT_CONNECTION."
+                } else {
+                    ""
+                };
+
+                Error::msg(format!(
+                    "the MQTT connection `{name}` isn't configured.{hint}"
+                ))
+            })
+    }
+
+    /// Check every connection; run at boot so a misconfiguration stops the application.
+    pub(crate) fn validate(&self) -> Result<()> {
+        self.connection(None)?;
+
+        for (name, connection) in &self.connections {
+            connection
+                .validate()
+                .map_err(|error| Error::msg(format!("MQTT connection `{name}`: {error}")))?;
+        }
+
+        Ok(())
+    }
+}
+
+/// The Last Will the broker publishes when a subscriber's connection drops uncleanly.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct LastWill {
+    /// The topic to publish the will to.
+    pub topic: String,
+    /// The will's payload.
+    pub message: String,
+    /// The will's quality of service.
+    pub qos: QoS,
+    /// Whether the broker retains the will.
+    pub retain: bool,
+}
+
+impl LastWill {
+    /// A will on `topic` with `message`, at QoS 0 and not retained.
+    pub fn new(topic: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            topic: topic.into(),
+            message: message.into(),
+            qos: QoS::AtMostOnce,
+            retain: false,
+        }
+    }
+}
+
+/// How to reach one broker.
+#[derive(Clone)]
+#[non_exhaustive]
+pub struct ConnectionConfig {
+    /// Host name or IP address (`MQTT_HOST`).
+    pub host: String,
+    /// Port (`MQTT_PORT`, default 1883, or 8883 with TLS).
+    pub port: u16,
+    /// Client id for subscribers (`MQTT_CLIENT_ID`). Publishes always use a random one.
+    pub client_id: Option<String>,
+    /// `MQTT_USERNAME`.
+    pub username: Option<String>,
+    /// `MQTT_PASSWORD`. Never printed by `Debug`.
+    pub password: Option<String>,
+    /// How long to wait for the broker: connecting and acknowledgements (`MQTT_TIMEOUT`, seconds).
+    pub timeout: Duration,
+    /// Keep-alive interval (`MQTT_KEEPALIVE`, seconds).
+    pub keep_alive: Duration,
+    /// Default QoS (`MQTT_QOS`).
+    pub qos: QoS,
+    /// Default retain flag for publishes (`MQTT_RETAIN`).
+    pub retain: bool,
+    /// Start subscribers with a clean session (`MQTT_CLEAN_SESSION`, default true).
+    pub clean_session: bool,
+    /// How long the broker keeps a persistent session after a disconnect (`MQTT_SESSION_EXPIRY`, seconds).
+    pub session_expiry: u32,
+    /// Use TLS (`MQTT_TLS`). Also on when a CA file is set.
+    pub tls: bool,
+    /// PEM certificate authorities to trust instead of the system's (`MQTT_CERT_FILE`).
+    pub ca_file: Option<PathBuf>,
+    /// PEM client certificate for mutual TLS (`MQTT_LOCAL_CERT`).
+    pub client_cert: Option<PathBuf>,
+    /// PEM client private key for mutual TLS (`MQTT_LOCAL_PK`).
+    pub client_key: Option<PathBuf>,
+    /// Last Will for subscribers (`MQTT_LAST_WILL_*`).
+    pub last_will: Option<LastWill>,
+}
+
+impl ConnectionConfig {
+    /// A plain connection to `host` on port 1883 with the defaults.
+    pub fn new(host: impl Into<String>) -> Self {
+        Self {
+            host: host.into(),
+            port: 1883,
+            client_id: None,
+            username: None,
+            password: None,
+            timeout: Duration::from_secs(10),
+            keep_alive: Duration::from_secs(60),
+            qos: QoS::AtMostOnce,
+            retain: false,
+            clean_session: true,
+            session_expiry: 3600,
+            tls: false,
+            ca_file: None,
+            client_cert: None,
+            client_key: None,
+            last_will: None,
+        }
+    }
+
+    /// Read a connection from the `MQTT_*` environment variables.
+    pub fn from_env(env: &Env) -> Self {
+        let defaults = Self::new(
+            env.get::<String>("MQTT_HOST")
+                .unwrap_or_else(|| "127.0.0.1".to_owned()),
+        );
+        let ca_file: Option<PathBuf> = env.get("MQTT_CERT_FILE");
+        let tls = env.get("MQTT_TLS").unwrap_or(false) || ca_file.is_some();
+        let seconds = |key: &str, default: Duration| {
+            env.get::<f64>(key)
+                .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
+                .map_or(default, Duration::from_secs_f64)
+        };
+
+        let last_will = env
+            .get::<String>("MQTT_LAST_WILL_TOPIC")
+            .map(|topic| LastWill {
+                topic,
+                message: env.get("MQTT_LAST_WILL_MESSAGE").unwrap_or_default(),
+                qos: env.get("MQTT_LAST_WILL_QOS").unwrap_or_default(),
+                retain: env.get("MQTT_LAST_WILL_RETAIN").unwrap_or(false),
+            });
+
+        Self {
+            port: env
+                .get("MQTT_PORT")
+                .unwrap_or(if tls { 8883 } else { 1883 }),
+            client_id: env.get("MQTT_CLIENT_ID"),
+            username: env.get("MQTT_USERNAME"),
+            password: env.get("MQTT_PASSWORD"),
+            timeout: seconds("MQTT_TIMEOUT", defaults.timeout),
+            keep_alive: seconds("MQTT_KEEPALIVE", defaults.keep_alive),
+            qos: env.get("MQTT_QOS").unwrap_or_default(),
+            retain: env.get("MQTT_RETAIN").unwrap_or(false),
+            clean_session: env.get("MQTT_CLEAN_SESSION").unwrap_or(true),
+            session_expiry: env
+                .get("MQTT_SESSION_EXPIRY")
+                .unwrap_or(defaults.session_expiry),
+            tls,
+            ca_file,
+            client_cert: env.get("MQTT_LOCAL_CERT"),
+            client_key: env.get("MQTT_LOCAL_PK"),
+            last_will,
+            ..defaults
+        }
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.client_cert.is_some() != self.client_key.is_some() {
+            return Err(Error::msg(
+                "a client certificate needs a private key, and the other way round",
+            ));
+        }
+
+        if self.client_cert.is_some() && self.ca_file.is_none() {
+            return Err(Error::msg(
+                "mutual TLS needs MQTT_CERT_FILE (the broker's CA) as well",
+            ));
+        }
+
+        if let Some(will) = &self.last_will {
+            validate_topic(&will.topic)?;
+        }
+
+        if !self.clean_session && self.client_id.is_none() {
+            return Err(Error::msg(
+                "a persistent session (MQTT_CLEAN_SESSION=false) needs a fixed MQTT_CLIENT_ID",
+            ));
+        }
+
+        Ok(())
+    }
+
+    /// rumqttc options for one connection.
+    ///
+    /// Publishes are short-lived: a clean session, no Last Will. Subscribers get the Last Will,
+    /// and a persistent session only with a fixed client id.
+    pub(crate) fn options(&self, client_id: &str, subscriber: bool) -> Result<MqttOptions> {
+        let mut options = MqttOptions::new(client_id, &self.host, self.port);
+
+        options.set_keep_alive(self.keep_alive.max(Duration::from_secs(1)));
+        // rumqttc accepts only 10 KB packets by default; allow anything MQTT can carry.
+        options.set_max_packet_size(Some(MAX_PACKET_SIZE));
+        options.set_connection_timeout(self.timeout.as_secs().max(1));
+
+        if let Some(username) = &self.username {
+            options.set_credentials(username, self.password.clone().unwrap_or_default());
+        }
+
+        let persistent = subscriber && !self.clean_session && self.client_id.is_some();
+        options.set_clean_start(!persistent);
+        options.set_session_expiry_interval(persistent.then_some(self.session_expiry));
+
+        if subscriber && let Some(will) = &self.last_will {
+            options.set_last_will(WireLastWill::new(
+                &will.topic,
+                will.message.clone(),
+                will.qos.to_rumqttc(),
+                will.retain,
+                None,
+            ));
+        }
+
+        if self.tls {
+            options.set_transport(self.transport()?);
+        }
+
+        Ok(options)
+    }
+
+    fn transport(&self) -> Result<Transport> {
+        let read = |path: &PathBuf, what: &str| {
+            std::fs::read(path).map_err(|error| {
+                Error::msg(format!(
+                    "can't read the MQTT {what} `{}`: {error}",
+                    path.display()
+                ))
+            })
+        };
+
+        let Some(ca_file) = &self.ca_file else {
+            return Ok(Transport::tls_with_default_config());
+        };
+
+        let client_auth = match (&self.client_cert, &self.client_key) {
+            (Some(cert), Some(key)) => {
+                Some((read(cert, "client certificate")?, read(key, "client key")?))
+            }
+            _ => None,
+        };
+
+        Ok(Transport::tls(read(ca_file, "CA file")?, client_auth, None))
+    }
+}
+
+impl fmt::Debug for ConnectionConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConnectionConfig")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("client_id", &self.client_id)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "******"))
+            .field("timeout", &self.timeout)
+            .field("qos", &self.qos)
+            .field("tls", &self.tls)
+            .finish_non_exhaustive()
+    }
+}

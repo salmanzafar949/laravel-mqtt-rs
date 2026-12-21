@@ -1,0 +1,92 @@
+//! A message received from, or recorded for, the broker.
+
+use bytes::Bytes;
+use laravel::{Error, Result};
+use serde::de::DeserializeOwned;
+
+use crate::QoS;
+
+/// An MQTT message: topic, payload and its MQTT 5 properties.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Message {
+    /// The topic the message was published to.
+    pub topic: String,
+    /// The raw payload.
+    pub payload: Bytes,
+    /// The quality of service it was delivered (or published) with.
+    pub qos: QoS,
+    /// Whether the broker had retained it.
+    pub retain: bool,
+    /// MQTT 5 user properties, in order.
+    pub user_properties: Vec<(String, String)>,
+    /// MQTT 5 content type, e.g. `application/json`.
+    pub content_type: Option<String>,
+    /// MQTT 5 response topic, for request/response.
+    pub response_topic: Option<String>,
+    /// MQTT 5 correlation data, for request/response.
+    pub correlation_data: Option<Bytes>,
+    /// MQTT 5 message expiry interval in seconds, if set.
+    pub expiry_seconds: Option<u32>,
+}
+
+impl Message {
+    /// A message on `topic` with `payload`, at QoS 0 and without properties. Handy in tests.
+    pub fn new(topic: impl Into<String>, payload: impl Into<Bytes>) -> Self {
+        Self {
+            topic: topic.into(),
+            payload: payload.into(),
+            qos: QoS::AtMostOnce,
+            retain: false,
+            user_properties: Vec::new(),
+            content_type: None,
+            response_topic: None,
+            correlation_data: None,
+            expiry_seconds: None,
+        }
+    }
+
+    /// The payload as UTF-8 text.
+    pub fn text(&self) -> Result<&str> {
+        std::str::from_utf8(&self.payload).map_err(|_| {
+            Error::msg(format!(
+                "the MQTT message on `{}` isn't valid UTF-8",
+                self.topic
+            ))
+        })
+    }
+
+    /// The payload decoded from JSON.
+    pub fn json<T: DeserializeOwned>(&self) -> Result<T> {
+        serde_json::from_slice(&self.payload).map_err(|error| {
+            Error::msg(format!(
+                "the MQTT message on `{}` isn't the expected JSON: {error}",
+                self.topic
+            ))
+        })
+    }
+
+    /// The first user property called `name`.
+    pub fn user_property(&self, name: &str) -> Option<&str> {
+        self.user_properties
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    }
+
+    pub(crate) fn from_publish(publish: &rumqttc::v5::mqttbytes::v5::Publish) -> Self {
+        let properties = publish.properties.clone().unwrap_or_default();
+
+        Self {
+            topic: String::from_utf8_lossy(&publish.topic).into_owned(),
+            payload: publish.payload.clone(),
+            qos: QoS::from_rumqttc(publish.qos),
+            retain: publish.retain,
+            user_properties: properties.user_properties,
+            content_type: properties.content_type,
+            response_topic: properties.response_topic,
+            correlation_data: properties.correlation_data,
+            expiry_seconds: properties.message_expiry_interval,
+        }
+    }
+}

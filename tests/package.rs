@@ -1,0 +1,290 @@
+//! The package as an application sees it: provider, config, fake, commands, boot checks.
+//! No broker needed.
+
+use std::time::Duration;
+
+use laravel::foundation::ApplicationBuilder;
+use laravel::queue;
+use laravel::testing::prelude::*;
+use laravel_mqtt::{
+    ConnectionConfig, Message, Mqtt, MqttConfig, MqttServiceProvider, PublishMqttMessage, QoS,
+};
+
+fn configure() -> ApplicationBuilder {
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_providers(|providers| {
+            providers.add(MqttServiceProvider);
+        })
+}
+
+fn create() -> Application {
+    configure().create()
+}
+
+#[laravel::test(app = create)]
+async fn the_default_connection_comes_from_the_environment(
+    app: Application,
+) -> laravel::Result<()> {
+    let mqtt = app.resolve::<Mqtt>().await;
+    assert!(format!("{mqtt:?}").contains("127.0.0.1"));
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn env_variables_configure_the_connection() -> laravel::Result<()> {
+    let app = configure()
+        .with_envs([
+            ("MQTT_HOST", "broker.example.com"),
+            ("MQTT_TLS", "true"),
+            ("MQTT_QOS", "2"),
+            ("MQTT_TIMEOUT", "0.5"),
+            ("MQTT_PASSWORD", "s3cret"),
+            ("MQTT_LAST_WILL_TOPIC", "devices/1/status"),
+            ("MQTT_LAST_WILL_MESSAGE", "offline"),
+        ])
+        .create();
+    app.boot().await?;
+
+    let config = app.config().section::<MqttConfig>();
+    let (name, connection) = config.connection(None)?;
+
+    assert_eq!(name, "default");
+    assert_eq!(connection.host, "broker.example.com");
+    assert_eq!(connection.port, 8883, "TLS defaults to port 8883");
+    assert_eq!(connection.qos, QoS::ExactlyOnce);
+    assert_eq!(connection.timeout, Duration::from_millis(500));
+    assert_eq!(
+        connection
+            .last_will
+            .as_ref()
+            .map(|will| will.message.as_str()),
+        Some("offline")
+    );
+    assert!(
+        !format!("{connection:?}").contains("s3cret"),
+        "Debug must not print the password"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn an_invalid_qos_stops_the_application_from_starting() {
+    let failure = std::panic::catch_unwind(|| configure().with_envs([("MQTT_QOS", "3")]).create())
+        .expect_err("creating the application should fail");
+    let message = failure
+        .downcast_ref::<String>()
+        .cloned()
+        .unwrap_or_default();
+
+    assert!(message.contains("MQTT_QOS"), "{message}");
+}
+
+#[laravel::test]
+async fn a_persistent_session_without_a_client_id_stops_the_boot() {
+    let error = configure()
+        .with_envs([("MQTT_CLEAN_SESSION", "false")])
+        .create()
+        .boot()
+        .await
+        .expect_err("boot should fail");
+
+    assert!(error.to_string().contains("MQTT_CLIENT_ID"), "{error}");
+}
+
+#[laravel::test]
+async fn a_client_certificate_without_its_key_stops_the_boot() {
+    let error = configure()
+        .with_envs([
+            ("MQTT_CERT_FILE", "/ca.pem"),
+            ("MQTT_LOCAL_CERT", "/client.pem"),
+        ])
+        .create()
+        .boot()
+        .await
+        .expect_err("boot should fail");
+
+    assert!(error.to_string().contains("private key"), "{error}");
+}
+
+#[laravel::test]
+async fn an_unknown_default_connection_stops_the_boot() {
+    let error = configure()
+        .with_envs([("MQTT_CONNECTION", "nope")])
+        .create()
+        .boot()
+        .await
+        .expect_err("boot should fail");
+
+    assert!(error.to_string().contains("MQTT_CONNECTION"), "{error}");
+}
+
+#[laravel::test]
+async fn named_connections_can_be_added_in_code() -> laravel::Result<()> {
+    let app = configure()
+        .with_config(|config, _| {
+            config.section_mut::<MqttConfig>().connections.insert(
+                "factory".to_owned(),
+                ConnectionConfig::new("factory.internal"),
+            );
+        })
+        .create();
+    app.boot().await?;
+
+    let config = app.config().section::<MqttConfig>();
+    assert_eq!(
+        config.connection(Some("factory"))?.1.host,
+        "factory.internal"
+    );
+    assert!(config.connection(Some("typo")).is_err());
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn the_fake_records_publishes_with_their_properties(app: Application) -> laravel::Result<()> {
+    let mqtt = app.swap(Mqtt::fake());
+
+    mqtt.publish("lights/hall", "on")
+        .qos(QoS::AtLeastOnce)
+        .retain(true)
+        .content_type("text/plain")
+        .user_property("source", "test")
+        .expires_in(Duration::from_secs(30))
+        .await?;
+
+    mqtt.assert_published("lights/hall");
+    mqtt.assert_published_payload("lights/hall", "on");
+    mqtt.assert_published_where("lights/hall", |message| {
+        message.qos == QoS::AtLeastOnce
+            && message.retain
+            && message.user_property("source") == Some("test")
+            && message.expiry_seconds == Some(30)
+    });
+    mqtt.assert_not_published("lights/kitchen");
+    mqtt.assert_published_count(1);
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn the_fake_explains_a_payload_mismatch(app: Application) -> laravel::Result<()> {
+    let mqtt = app.swap(Mqtt::fake());
+    mqtt.publish("t", "on").await?;
+
+    let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        mqtt.assert_published_payload("t", "off")
+    }))
+    .expect_err("the assertion should fail");
+    let message = failure
+        .downcast_ref::<String>()
+        .cloned()
+        .unwrap_or_default();
+
+    assert!(message.contains("\"on\""), "{message}");
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn invalid_topics_are_rejected_before_connecting(app: Application) {
+    let mqtt = app.swap(Mqtt::fake());
+
+    assert!(mqtt.publish("", "x").await.is_err());
+    assert!(mqtt.publish("sensors/#", "x").await.is_err());
+    assert!(mqtt.subscribe(["a/#/b"]).await.is_err());
+    assert!(mqtt.subscribe(Vec::<String>::new()).await.is_err());
+    mqtt.assert_nothing_published();
+}
+
+#[laravel::test(app = create)]
+async fn the_fake_records_queued_publishes(app: Application) -> laravel::Result<()> {
+    let mqtt = app.swap(Mqtt::fake());
+
+    mqtt.publish("orders/created", "{\"id\":1}").queue().await?;
+
+    mqtt.assert_queued("orders/created");
+    mqtt.assert_nothing_published();
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn queueing_for_real_dispatches_the_publish_job(app: Application) -> laravel::Result<()> {
+    let jobs = queue::fake();
+    let mqtt = app.resolve::<Mqtt>().await;
+
+    mqtt.publish("orders/created", vec![0xff, 0x00, 0xfe])
+        .qos(QoS::ExactlyOnce)
+        .queue()
+        .await?;
+
+    jobs.assert_pushed_where::<PublishMqttMessage>(|job| {
+        job.topic == "orders/created" && job.payload == [0xff, 0x00, 0xfe] && job.qos == 2
+    });
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn fake_subscriptions_receive_matching_delivered_messages(
+    app: Application,
+) -> laravel::Result<()> {
+    let mqtt = app.swap(Mqtt::fake());
+    let mut subscription = mqtt
+        .subscribe([
+            "sensors/+/temp",
+            "$share/workers/alerts/#",
+            "sensors/+/temp",
+        ])
+        .await?;
+
+    mqtt.assert_subscribed("sensors/+/temp");
+    assert_eq!(
+        mqtt.subscriptions(),
+        vec![vec![
+            "sensors/+/temp".to_owned(),
+            "$share/workers/alerts/#".to_owned()
+        ]]
+    );
+
+    mqtt.deliver(Message::new("other/topic", "ignored"));
+    mqtt.deliver(Message::new("sensors/1/temp", "21.5"));
+    mqtt.deliver(Message::new("alerts/fire", "!"));
+
+    assert_eq!(subscription.recv().await?.text()?, "21.5");
+    assert_eq!(subscription.recv().await?.topic, "alerts/fire");
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn the_publish_command_uses_the_service(app: Application) {
+    let mqtt = app.swap(Mqtt::fake());
+
+    app.command("mqtt:publish home/light on --qos 1 --retain")
+        .await
+        .assert_successful()
+        .assert_error_output_contains("Published to `home/light`");
+
+    mqtt.assert_published_where("home/light", |message| {
+        message.qos == QoS::AtLeastOnce && message.retain
+    });
+}
+
+#[laravel::test(app = create)]
+async fn the_publish_command_rejects_bad_input(app: Application) {
+    let mqtt = app.swap(Mqtt::fake());
+
+    app.command("mqtt:publish a/# on").await.assert_failed();
+    app.command("mqtt:publish a on --qos 5")
+        .await
+        .assert_failed();
+    app.command("mqtt:publish a on --retain --no-retain")
+        .await
+        .assert_failed();
+
+    mqtt.assert_nothing_published();
+}

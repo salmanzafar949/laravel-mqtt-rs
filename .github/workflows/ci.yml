@@ -1,0 +1,95 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Format, lint and test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Format
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Tests
+        run: cargo test
+
+  broker:
+    name: Real broker (Mosquitto, MQTT 5)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Generate test certificates
+        run: |
+          mkdir -p "$RUNNER_TEMP/certs" && cd "$RUNNER_TEMP/certs"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 2 -keyout ca.key -out ca.crt -subj "/CN=Test CA" \
+            -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign"
+          openssl req -newkey rsa:2048 -nodes -keyout server.key -out server.csr -subj "/CN=localhost"
+          printf "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n" > server.ext
+          openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 2 -out server.crt -extfile server.ext
+          openssl req -newkey rsa:2048 -nodes -keyout client.key -out client.csr -subj "/CN=client"
+          printf "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=clientAuth\n" > client.ext
+          openssl x509 -req -in client.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 2 -out client.crt -extfile client.ext
+          chmod 644 *
+
+      - name: Start Mosquitto
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mosquitto mosquitto-clients
+          C="$RUNNER_TEMP/certs"
+          mosquitto_passwd -b -c "$RUNNER_TEMP/passwd" alice s3cret
+          chmod 644 "$RUNNER_TEMP/passwd"
+          cat > "$RUNNER_TEMP/mosquitto.conf" <<CONF
+          per_listener_settings true
+          listener 1883 127.0.0.1
+          allow_anonymous true
+          listener 1884 127.0.0.1
+          allow_anonymous false
+          password_file $RUNNER_TEMP/passwd
+          listener 8883 127.0.0.1
+          allow_anonymous true
+          cafile $C/ca.crt
+          certfile $C/server.crt
+          keyfile $C/server.key
+          listener 8884 127.0.0.1
+          allow_anonymous true
+          cafile $C/ca.crt
+          certfile $C/server.crt
+          keyfile $C/server.key
+          require_certificate true
+          CONF
+          mosquitto -c "$RUNNER_TEMP/mosquitto.conf" -d
+          for i in $(seq 1 10); do mosquitto_pub -V 5 -h 127.0.0.1 -p 1883 -t ci/ping -m up && break; sleep 1; done
+
+      - name: Broker tests
+        env:
+          MQTT_E2E: '1'
+          MQTT_E2E_AUTH_PORT: '1884'
+          MQTT_E2E_TLS_PORT: '8883'
+          MQTT_E2E_MTLS_PORT: '8884'
+        run: MQTT_E2E_CERTS="$RUNNER_TEMP/certs" cargo test --test broker

@@ -1,0 +1,134 @@
+//! `mqtt:publish` and `mqtt:subscribe`.
+
+use laravel::console::{Console, command};
+use laravel::container::Inject;
+
+use crate::{Mqtt, MqttMessageReceived, QoS};
+
+/// Publish a message to an MQTT topic.
+#[command("mqtt:publish")]
+pub async fn publish(
+    /// The topic to publish to.
+    topic: String,
+    /// The message payload.
+    message: String,
+    /// Quality of service: 0, 1 or 2 (default: the connection's).
+    #[arg(long)]
+    qos: Option<u8>,
+    /// Ask the broker to retain the message.
+    #[arg(long, conflicts_with = "no_retain")]
+    retain: bool,
+    /// Don't retain the message, even if the connection retains by default.
+    #[arg(long)]
+    no_retain: bool,
+    /// The connection to use (default: MQTT_CONNECTION).
+    #[arg(long)]
+    connection: Option<String>,
+    console: &mut Console,
+    mqtt: Inject<Mqtt>,
+) -> laravel::Result<u8> {
+    let mut pending = mqtt.publish(&topic, message);
+
+    if let Some(level) = qos {
+        match QoS::try_from(level) {
+            Ok(qos) => pending = pending.qos(qos),
+            Err(error) => {
+                console.error(error.to_string());
+                return Ok(1);
+            }
+        }
+    }
+
+    if retain || no_retain {
+        pending = pending.retain(retain);
+    }
+
+    if let Some(connection) = connection {
+        pending = pending.on(connection);
+    }
+
+    match pending.await {
+        Ok(()) => {
+            console.success(format!("Published to `{topic}`."));
+            Ok(0)
+        }
+        Err(error) => {
+            console.error(format!("Failed to publish to `{topic}`: {error}"));
+            Ok(1)
+        }
+    }
+}
+
+/// Subscribe to MQTT topic filters, print each message and dispatch `MqttMessageReceived`.
+#[command("mqtt:subscribe", long_running)]
+pub async fn subscribe(
+    /// One or more topic filters (wildcards and `$share/<group>/...` allowed).
+    #[arg(required = true)]
+    filters: Vec<String>,
+    /// Maximum quality of service: 0, 1 or 2 (default: the connection's).
+    #[arg(long)]
+    qos: Option<u8>,
+    /// The connection to use (default: MQTT_CONNECTION).
+    #[arg(long)]
+    connection: Option<String>,
+    console: &mut Console,
+    mqtt: Inject<Mqtt>,
+) -> laravel::Result<u8> {
+    let mut pending = mqtt.subscribe(filters.clone());
+
+    if let Some(level) = qos {
+        match QoS::try_from(level) {
+            Ok(qos) => pending = pending.qos(qos),
+            Err(error) => {
+                console.error(error.to_string());
+                return Ok(1);
+            }
+        }
+    }
+
+    if let Some(connection) = connection {
+        pending = pending.on(connection);
+    }
+
+    let shutdown = console.trap_shutdown()?;
+
+    let mut subscription = match pending.await {
+        Ok(subscription) => subscription,
+        Err(error) => {
+            console.error(format!("Failed to subscribe: {error}"));
+            return Ok(1);
+        }
+    };
+
+    console.info(format!(
+        "Subscribed to {} (Ctrl+C to stop).",
+        filters.join(", ")
+    ));
+
+    loop {
+        tokio::select! {
+            received = subscription.recv() => {
+                let message = match received {
+                    Ok(message) => message,
+                    Err(error) => {
+                        console.error(format!("The MQTT subscription failed: {error}"));
+                        return Ok(1);
+                    }
+                };
+
+                // Silenced by the console's global `--quiet`.
+                console.line(format!("[{}] {}", message.topic, String::from_utf8_lossy(&message.payload)));
+
+                if let Err(error) = MqttMessageReceived::new(subscription.connection(), &message).dispatch().await {
+                    laravel::report(error);
+                }
+            }
+            () = shutdown.wait() => break,
+        }
+    }
+
+    subscription.disconnect().await;
+    console.info("Stopped the MQTT subscription.");
+
+    Ok(0)
+}
