@@ -64,11 +64,17 @@ jobs:
           M="$RUNNER_TEMP/mosquitto"
           mkdir -p "$M"
           cp "$RUNNER_TEMP"/certs/*.crt "$RUNNER_TEMP"/certs/*.key "$M/"
-          cat > "$M/mosquitto.conf" <<'CONF'
-          per_listener_settings true
+          # Two brokers. With per_listener_settings, Mosquitto 2.0.18 doesn't queue
+          # messages for offline persistent sessions, so the plain broker (which the
+          # session tests use) runs with default settings.
+          cat > "$M/plain.conf" <<'CONF'
           log_dest stdout
           listener 1883 127.0.0.1
           allow_anonymous true
+          CONF
+          cat > "$M/secure.conf" <<'CONF'
+          per_listener_settings true
+          log_dest stdout
           listener 1884 127.0.0.1
           allow_anonymous false
           password_file /mosquitto/config/passwd
@@ -87,17 +93,21 @@ jobs:
           IMAGE=eclipse-mosquitto:2.0.18
           docker run --rm -v "$M:/mosquitto/config" "$IMAGE" mosquitto_passwd -b -c /mosquitto/config/passwd alice s3cret
           sudo chmod -R a+rX "$M"
-          docker run -d --name mqtt --network host -v "$M:/mosquitto/config" "$IMAGE"
+          docker run -d --name mqtt --network host -v "$M:/mosquitto/config" "$IMAGE" \
+            mosquitto -c /mosquitto/config/plain.conf
+          docker run -d --name mqtt-secure --network host -v "$M:/mosquitto/config" "$IMAGE" \
+            mosquitto -c /mosquitto/config/secure.conf
 
           pub() { docker exec mqtt mosquitto_pub -V 5 -t ci/ping -m up "$@"; }
-          for i in $(seq 1 15); do pub -h 127.0.0.1 -p 1883 && break; sleep 1; done
-          # Fail here, with the broker's log, if any listener didn't come up.
+          for i in $(seq 1 15); do pub -h 127.0.0.1 -p 1883 && pub -h 127.0.0.1 -p 1884 -u alice -P s3cret && break; sleep 1; done
+          # Fail here, with the brokers' logs, if any listener didn't come up.
           if ! { pub -h 127.0.0.1 -p 1883 \
               && pub -h 127.0.0.1 -p 1884 -u alice -P s3cret \
               && pub -h localhost -p 8883 --cafile /mosquitto/config/ca.crt \
               && pub -h localhost -p 8884 --cafile /mosquitto/config/ca.crt \
                    --cert /mosquitto/config/client.crt --key /mosquitto/config/client.key; }; then
             docker logs mqtt
+            docker logs mqtt-secure
             exit 1
           fi
 

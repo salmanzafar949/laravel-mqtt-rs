@@ -172,6 +172,10 @@ Each subscriber process needs its own client id: the broker disconnects a client
 connects with the same id. To spread messages across several workers, use a shared subscription
 (`$share/<group>/<filter>`) instead.
 
+> **Mosquitto:** with `per_listener_settings true`, Mosquitto 2.0.18 resumes the session but
+> doesn't queue messages for offline clients, so nothing arrives on reconnect. Persistent sessions
+> work with the default settings.
+
 ### More than one broker
 
 Add connections in code and select them with `.on(..)` or `--connection`:
