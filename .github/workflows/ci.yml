@@ -59,43 +59,47 @@ jobs:
 
       - name: Start Mosquitto
         run: |
-          sudo apt-get update
-          sudo apt-get install -y mosquitto mosquitto-clients
-          # The package starts a service on 1883, and AppArmor only lets mosquitto read
-          # files under /etc/mosquitto, so replace the service with our own config there.
-          sudo systemctl stop mosquitto
-          D=/etc/mosquitto/ci
-          sudo mkdir -p "$D"
-          sudo cp "$RUNNER_TEMP/certs/ca.crt" "$RUNNER_TEMP/certs/server.crt" "$RUNNER_TEMP/certs/server.key" "$D/"
-          sudo mosquitto_passwd -b -c "$D/passwd" alice s3cret
-          sudo chown -R mosquitto:mosquitto "$D"
-          sudo tee /etc/mosquitto/ci.conf > /dev/null <<CONF
+          # The official image, not Ubuntu's package: the package runs its own broker
+          # on 1883 and its sandbox keeps mosquitto from reading files elsewhere.
+          M="$RUNNER_TEMP/mosquitto"
+          mkdir -p "$M"
+          cp "$RUNNER_TEMP"/certs/*.crt "$RUNNER_TEMP"/certs/*.key "$M/"
+          cat > "$M/mosquitto.conf" <<'CONF'
           per_listener_settings true
+          log_dest stdout
           listener 1883 127.0.0.1
           allow_anonymous true
           listener 1884 127.0.0.1
           allow_anonymous false
-          password_file $D/passwd
+          password_file /mosquitto/config/passwd
           listener 8883 127.0.0.1
           allow_anonymous true
-          cafile $D/ca.crt
-          certfile $D/server.crt
-          keyfile $D/server.key
+          cafile /mosquitto/config/ca.crt
+          certfile /mosquitto/config/server.crt
+          keyfile /mosquitto/config/server.key
           listener 8884 127.0.0.1
           allow_anonymous true
-          cafile $D/ca.crt
-          certfile $D/server.crt
-          keyfile $D/server.key
+          cafile /mosquitto/config/ca.crt
+          certfile /mosquitto/config/server.crt
+          keyfile /mosquitto/config/server.key
           require_certificate true
           CONF
-          sudo mosquitto -c /etc/mosquitto/ci.conf -d
-          for i in $(seq 1 10); do mosquitto_pub -V 5 -h 127.0.0.1 -p 1883 -t ci/ping -m up && break; sleep 1; done
-          # Fail here, not in the tests, if a listener didn't come up.
-          mosquitto_pub -V 5 -h 127.0.0.1 -p 1883 -t ci/ping -m up
-          mosquitto_pub -V 5 -h 127.0.0.1 -p 1884 -u alice -P s3cret -t ci/ping -m up
-          mosquitto_pub -V 5 -h localhost -p 8883 --cafile "$RUNNER_TEMP/certs/ca.crt" -t ci/ping -m up
-          mosquitto_pub -V 5 -h localhost -p 8884 --cafile "$RUNNER_TEMP/certs/ca.crt" \
-            --cert "$RUNNER_TEMP/certs/client.crt" --key "$RUNNER_TEMP/certs/client.key" -t ci/ping -m up
+          IMAGE=eclipse-mosquitto:2.0.18
+          docker run --rm -v "$M:/mosquitto/config" "$IMAGE" mosquitto_passwd -b -c /mosquitto/config/passwd alice s3cret
+          sudo chmod -R a+rX "$M"
+          docker run -d --name mqtt --network host -v "$M:/mosquitto/config" "$IMAGE"
+
+          pub() { docker exec mqtt mosquitto_pub -V 5 -t ci/ping -m up "$@"; }
+          for i in $(seq 1 15); do pub -h 127.0.0.1 -p 1883 && break; sleep 1; done
+          # Fail here, with the broker's log, if any listener didn't come up.
+          if ! { pub -h 127.0.0.1 -p 1883 \
+              && pub -h 127.0.0.1 -p 1884 -u alice -P s3cret \
+              && pub -h localhost -p 8883 --cafile /mosquitto/config/ca.crt \
+              && pub -h localhost -p 8884 --cafile /mosquitto/config/ca.crt \
+                   --cert /mosquitto/config/client.crt --key /mosquitto/config/client.key; }; then
+            docker logs mqtt
+            exit 1
+          fi
 
       - name: Broker tests
         env:
