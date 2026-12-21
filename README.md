@@ -36,8 +36,8 @@ for Laravel (PHP). Built on [`rumqttc`](https://github.com/bytebeamio/rumqtt)'s 
 - **`mqtt:publish`** and **`mqtt:subscribe`** commands.
 - **A fake** with assertions on publishes, queued publishes and subscriptions, which can also feed
   messages to subscribers.
-- **Checked at boot**: an invalid QoS, a client certificate without its key, or a persistent
-  session without a client id stops the application before it starts.
+- **Checked at boot**: an invalid QoS, port, timeout or keep-alive, a client certificate without
+  its key, or a persistent session without a client id stops the application before it starts.
 
 ## Installation
 
@@ -139,10 +139,15 @@ pub async fn record_temperature(event: Event<MqttMessageReceived>) -> laravel::R
 Use `#[listener(queued)]` to handle messages on your queue workers.
 
 **Delivery guarantees.** A QoS 1 or 2 message is acknowledged to the broker only after its event
-has been dispatched. If dispatching fails (a listener returns an error, or the queue is down), it's
-retried 3 more times, after 1, 2 and 4 seconds, and then logged and given up. If the process stops
-or dies first, the message stays unacknowledged, and a persistent session gets it again. Note
-that when one listener fails, the framework skips the listeners after it.
+has been dispatched, so if the process dies while handling it, a persistent session gets it
+again.
+
+If dispatching fails (a listener returns an error, or the queue is down), the message is logged
+with its topic and skipped. The framework also skips the listeners after the one that failed. So
+log bad input in a listener rather than returning an error. To ride out short queue outages, pass
+`--retries 3`: a failed message is then retried with backoff (1, 2, 4 seconds) before it's
+skipped. Each retry runs *every* listener again, so only use it with listeners that are safe to
+repeat. If the subscriber is stopped during a retry, the message stays unacknowledged.
 
 On SIGINT or SIGTERM the subscriber finishes the current message and disconnects cleanly, so the
 Last Will isn't sent.

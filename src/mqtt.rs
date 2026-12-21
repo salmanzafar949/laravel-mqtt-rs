@@ -612,6 +612,7 @@ fn assert_recorded(records: &[Record], verb: &str, topic: &str, check: impl Fn(&
             .iter()
             .map(|record| record.message.topic.as_str())
             .collect();
+        topics.sort_unstable();
         topics.dedup();
 
         if topics.is_empty() {

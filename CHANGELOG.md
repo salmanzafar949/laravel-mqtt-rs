@@ -3,9 +3,10 @@
 All notable changes to `laravel-mqtt-rs` are documented here. This project follows
 [Semantic Versioning](https://semver.org/); before 1.0, minor versions may break the API.
 
-## [Unreleased]
+## [0.2.0] - 2026-12-21
 
-Fixes from an independent end-user QA pass.
+Fixes from two independent end-user QA passes. 0.2.0 rather than 0.1.1 because when messages
+are acknowledged, and what the fake accepts, have changed.
 
 ### Fixed
 - **Memory:** each publish connection allocated an in-flight table for 65,535 messages (~13 MB),
@@ -16,20 +17,20 @@ Fixes from an independent end-user QA pass.
   `MQTT_TIMEOUT` of 0 or less is rejected at boot instead of silently becoming 10 seconds.
 - **Messages are acknowledged after they're handled:** a subscriber acknowledges a QoS 1/2
   message only when it asks for the next one (or disconnects), so a message being handled when
-  the process dies is redelivered to a persistent session. `mqtt:subscribe` retries a failed
-  event dispatch (1, 2, 4 s) before giving up on the message, and doesn't acknowledge it if it's
-  stopped meanwhile.
+  the process dies is redelivered to a persistent session.
 - **Timeouts are exact:** a failed publish no longer waits an extra second to disconnect, a
   subscribe timeout is no longer rounded down to whole seconds, and an unreachable broker is
-  reported as "didn't respond" rather than "didn't acknowledge the message".
+  reported as "didn't respond" (for publishes and subscribes) rather than "didn't acknowledge".
 - **The fake behaves like the real client** inside the application: it applies the connection's
   default QoS and retain, and rejects unknown connection names.
 
 ### Added
 - `assert_published_on(connection, topic)` on the fake. A failed `assert_published` lists the
   topics that were published.
-- A warning naming the reason when the broker disconnects a subscriber, with a hint when another
-  client took over its client id.
+- `mqtt:subscribe --retries N`: retry a message whose event dispatch fails (backoff 1, 2, 4 s, …)
+  before skipping it. Off by default, because a retry runs every listener again. A message is
+  left unacknowledged if the subscriber stops during a retry.
+- A warning when another client keeps taking over a subscriber's client id.
 
 ### Changed
 - README: delivery guarantees, throughput and broker queue limits, disconnecting subscriptions

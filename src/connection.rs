@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 use std::hash::{BuildHasher, RandomState};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use laravel::{Error, Result};
@@ -12,7 +12,7 @@ use rumqttc::v5::mqttbytes::v5::{
     DisconnectReasonCode, Filter, Packet, PubAckReason, PubCompReason, PubRecReason, Publish,
     PublishProperties, SubscribeReasonCode,
 };
-use rumqttc::v5::{AsyncClient, ConnectionError, Event, EventLoop};
+use rumqttc::v5::{AsyncClient, ConnectionError, Event, EventLoop, StateError};
 
 use crate::{ConnectionConfig, Message, QoS};
 
@@ -191,6 +191,10 @@ pub(crate) struct Live {
     host: String,
     config: ConnectionConfig,
     backoff: Duration,
+    /// Whether the broker answered the CONNECT (for the error when it never does).
+    connected: bool,
+    /// When the connection last came back, to spot a broker that keeps dropping us.
+    reconnected_at: Option<Instant>,
 }
 
 impl Live {
@@ -216,13 +220,19 @@ impl Live {
             host: format!("{}:{}", config.host, config.port),
             config: config.clone(),
             backoff: Duration::from_secs(1),
+            connected: false,
+            reconnected_at: None,
         };
 
         match tokio::time::timeout(config.timeout, live.subscribe_and_confirm()).await {
             Ok(Ok(())) => Ok(live),
             Ok(Err(error)) => Err(error),
-            Err(_) => Err(Error::msg(format!(
+            Err(_) if live.connected => Err(Error::msg(format!(
                 "the MQTT broker at {} didn't confirm the subscription within {:?}",
+                live.host, config.timeout
+            ))),
+            Err(_) => Err(Error::msg(format!(
+                "the MQTT broker at {} didn't respond within {:?}",
                 live.host, config.timeout
             ))),
         }
@@ -250,6 +260,7 @@ impl Live {
 
                     return Ok(());
                 }
+                Ok(Event::Incoming(Packet::ConnAck(_))) => self.connected = true,
                 Ok(Event::Incoming(Packet::Publish(publish))) => self.buffered.push_back(publish),
                 Ok(_) => {}
                 Err(error) => return Err(connection_failed(&self.host, &self.config, &error)),
@@ -273,21 +284,9 @@ impl Live {
 
                     return Ok(self.hand_out(publish));
                 }
-                Ok(Event::Incoming(Packet::Disconnect(disconnect))) => {
-                    let hint = if disconnect.reason_code == DisconnectReasonCode::SessionTakenOver {
-                        " (another client connected with the same client id)"
-                    } else {
-                        ""
-                    };
-
-                    tracing::warn!(
-                        broker = %self.host,
-                        reason = ?disconnect.reason_code,
-                        "the MQTT broker disconnected this subscriber{hint}"
-                    );
-                }
                 Ok(Event::Incoming(Packet::ConnAck(ack))) => {
                     tracing::warn!(broker = %self.host, "reconnected to the MQTT broker");
+                    self.reconnected_at = Some(Instant::now());
 
                     if !ack.session_present {
                         self.client
@@ -303,10 +302,36 @@ impl Live {
                     // Its packet id belongs to the dead connection; the broker redelivers it.
                     self.unacked = None;
                     tracing::warn!(broker = %self.host, %error, retry_in = ?self.backoff, "lost the MQTT connection; reconnecting");
+                    self.explain(&error);
                     tokio::time::sleep(self.backoff).await;
                     self.backoff = (self.backoff * 2).min(MAX_BACKOFF);
                 }
             }
+        }
+    }
+
+    /// Say why the broker keeps dropping us, when we can tell: it took the session over for
+    /// another client, or (when the reason gets lost) the connection keeps dropping right after
+    /// it comes back while a fixed client id is in use.
+    fn explain(&self, error: &ConnectionError) {
+        let taken_over = matches!(
+            error,
+            ConnectionError::MqttState(StateError::ServerDisconnect {
+                reason_code: DisconnectReasonCode::SessionTakenOver,
+                ..
+            })
+        );
+        let flapping = self.config.client_id.is_some()
+            && self
+                .reconnected_at
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(5));
+
+        if taken_over || flapping {
+            tracing::warn!(
+                broker = %self.host,
+                client_id = self.config.client_id.as_deref().unwrap_or("(random)"),
+                "another client seems to be connecting with the same client id; each subscriber process needs its own MQTT_CLIENT_ID"
+            );
         }
     }
 

@@ -478,7 +478,12 @@ async fn fractional_timeouts_are_exact() {
 
     silent.timeout = Duration::from_millis(1500);
     let started = Instant::now();
-    assert!(mqtt(silent).subscribe(["t"]).await.is_err());
+    let error = mqtt(silent)
+        .subscribe(["t"])
+        .await
+        .err()
+        .expect("should time out");
+    assert!(error.to_string().contains("didn't respond"), "{error}");
     let elapsed = started.elapsed();
     assert!(
         elapsed >= Duration::from_millis(1400) && elapsed < Duration::from_millis(1900),

@@ -367,3 +367,31 @@ async fn a_missing_topic_lists_what_was_published(app: Application) -> laravel::
 
     Ok(())
 }
+
+#[laravel::test(app = create)]
+async fn the_subscribe_command_offers_opt_in_retries(app: Application) {
+    app.command("mqtt:subscribe --help")
+        .await
+        .assert_successful()
+        .assert_output_contains("--retries");
+}
+
+#[laravel::test(app = create)]
+async fn a_missing_topic_lists_each_published_topic_once(app: Application) -> laravel::Result<()> {
+    let mqtt = app.swap(Mqtt::fake());
+    for topic in ["b", "a", "b", "a"] {
+        mqtt.publish(topic, "x").await?;
+    }
+
+    let failure =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| mqtt.assert_published("c")))
+            .expect_err("the assertion should fail");
+    let message = failure
+        .downcast_ref::<String>()
+        .cloned()
+        .unwrap_or_default();
+
+    assert!(message.ends_with("topics published to: a, b"), "{message}");
+
+    Ok(())
+}

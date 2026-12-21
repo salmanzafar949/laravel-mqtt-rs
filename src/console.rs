@@ -7,16 +7,14 @@ use laravel::container::Inject;
 
 use crate::{Message, Mqtt, MqttMessageReceived, QoS};
 
-/// How many times `mqtt:subscribe` dispatches a message's event before giving up on it.
-const DISPATCH_ATTEMPTS: u32 = 4;
-
-/// Dispatch `MqttMessageReceived`, retrying with backoff (1 s, 2 s, 4 s) when a listener or the
-/// queue fails. The message is acknowledged only after this returns. Returns `false` if a
-/// shutdown arrived first.
-async fn handle(connection: &str, message: &Message, shutdown: &Shutdown) -> bool {
+/// Dispatch `MqttMessageReceived`, retrying up to `retries` times with backoff (1 s, 2 s, 4 s,
+/// …) when a listener or the queue fails. A retry runs every listener again. The message is
+/// acknowledged only after this returns. Returns `false` if a shutdown arrived first.
+async fn handle(connection: &str, message: &Message, retries: u32, shutdown: &Shutdown) -> bool {
+    let attempts = retries.saturating_add(1);
     let mut delay = Duration::from_secs(1);
 
-    for attempt in 1..=DISPATCH_ATTEMPTS {
+    for attempt in 1..=attempts {
         let error = match MqttMessageReceived::new(connection, message)
             .dispatch()
             .await
@@ -25,13 +23,13 @@ async fn handle(connection: &str, message: &Message, shutdown: &Shutdown) -> boo
             Err(error) => error,
         };
 
-        if attempt == DISPATCH_ATTEMPTS {
+        if attempt == attempts {
             tracing::error!(
                 topic = %message.topic,
                 connection,
-                attempts = DISPATCH_ATTEMPTS,
+                attempts,
                 %error,
-                "giving up on an MQTT message: dispatching MqttMessageReceived kept failing"
+                "skipping an MQTT message: dispatching MqttMessageReceived failed"
             );
             laravel::report(error);
 
@@ -52,7 +50,7 @@ async fn handle(connection: &str, message: &Message, shutdown: &Shutdown) -> boo
             () = shutdown.wait() => return false,
         }
 
-        delay *= 2;
+        delay = (delay * 2).min(Duration::from_secs(60));
     }
 
     true
@@ -124,6 +122,10 @@ pub async fn subscribe(
     /// The connection to use (default: MQTT_CONNECTION).
     #[arg(long)]
     connection: Option<String>,
+    /// Retry a message whose event dispatch fails this many times (with backoff) before skipping
+    /// it. Each retry runs every listener again, so keep listeners idempotent.
+    #[arg(long, value_name = "N", default_value_t = 0)]
+    retries: u32,
     console: &mut Console,
     mqtt: Inject<Mqtt>,
 ) -> laravel::Result<u8> {
@@ -172,7 +174,7 @@ pub async fn subscribe(
                 // Silenced by the console's global `--quiet`.
                 console.line(format!("[{}] {}", message.topic, String::from_utf8_lossy(&message.payload)));
 
-                if !handle(subscription.connection(), &message, &shutdown).await {
+                if !handle(subscription.connection(), &message, retries, &shutdown).await {
                     // Stopped before the message was handled: leave it unacknowledged, so a
                     // persistent session gets it again.
                     subscription.keep_unacknowledged();
