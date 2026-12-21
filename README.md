@@ -240,6 +240,16 @@ MQTT_E2E=1 cargo test           # also runs tests/broker.rs against Mosquitto on
 
 See `tests/broker.rs` for the optional auth and TLS broker variables.
 
+## Releasing
+
+Releases are published from CI. Bump `version` in `Cargo.toml` (and update `CHANGELOG.md`), then
+merge to `main`. Once every check passes, the `release` job publishes that version to crates.io and
+creates the matching `vX.Y.Z` tag and GitHub release. A version that's already on crates.io is
+skipped.
+
+It needs a crates.io API token (scopes `publish-new` and `publish-update`) saved as the
+`CARGO_REGISTRY_TOKEN` repository secret.
+
 ## License
 
 MIT
