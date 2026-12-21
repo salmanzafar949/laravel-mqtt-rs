@@ -101,8 +101,9 @@ To keep a request from waiting on the broker, queue the publish instead of await
 mqtt.publish("orders/created", payload).qos(QoS::AtLeastOnce).queue().await?;
 ```
 
-A queue worker runs it as a `PublishMqttMessage` job. If the publish fails, the job fails and is
-retried. Binary payloads are supported.
+A queue worker runs it as a `PublishMqttMessage` job. A failed publish is retried: up to 5
+attempts in all, waiting 5 seconds, 30 seconds, then 2 minutes between them, before the job is
+recorded as failed. Binary payloads are supported.
 
 ## Subscribing
 
@@ -114,7 +115,8 @@ Run a subscriber, for example under your process manager:
 laravel mqtt:subscribe "sensors/+/temperature" '$share/workers/orders/#' --qos 1
 ```
 
-It prints each message and dispatches `MqttMessageReceived`, so you handle messages with listeners:
+It prints each message and dispatches `MqttMessageReceived`, so you handle messages with listeners.
+Every listener receives every message, so check the topic:
 
 ```rust
 use laravel::event::{Event, listener};
@@ -122,29 +124,55 @@ use laravel_mqtt::MqttMessageReceived;
 
 #[listener]
 pub async fn record_temperature(event: Event<MqttMessageReceived>) -> laravel::Result<()> {
+    if !event.topic.starts_with("sensors/") {
+        return Ok(());
+    }
+
     let celsius: f64 = event.text().unwrap_or_default().parse()?;
+    // `tracing` is the framework's logger: `cargo add tracing`.
     tracing::info!(topic = %event.topic, celsius, "measured");
 
     Ok(())
 }
 ```
 
-Use `#[listener(queued)]` to handle messages on your queue workers. On SIGINT or SIGTERM the
-subscriber finishes the current message and disconnects cleanly, so the Last Will isn't sent.
+Use `#[listener(queued)]` to handle messages on your queue workers.
+
+**Delivery guarantees.** A QoS 1 or 2 message is acknowledged to the broker only after its event
+has been dispatched. If dispatching fails (a listener returns an error, or the queue is down), it's
+retried 3 more times, after 1, 2 and 4 seconds, and then logged and given up. If the process stops
+or dies first, the message stays unacknowledged, and a persistent session gets it again. Note
+that when one listener fails, the framework skips the listeners after it.
+
+On SIGINT or SIGTERM the subscriber finishes the current message and disconnects cleanly, so the
+Last Will isn't sent.
+
+**Throughput.** One `mqtt:subscribe` process handles messages one at a time; with fast listeners
+that's a few thousand a second. If messages arrive faster than that, the broker queues them for
+the subscriber and drops what doesn't fit (Mosquitto's `max_queued_messages`, 1000 by default).
+Raise that limit, keep listeners fast (queue the slow work), or spread the load across several
+subscribers with a shared subscription.
 
 ### From code
 
 ```rust
 let mut subscription = mqtt.subscribe(["sensors/#"]).qos(QoS::AtLeastOnce).await?;
 
-loop {
+// Handle the next 10 messages.
+for _ in 0..10 {
     let message = subscription.recv().await?;
     println!("{}: {}", message.topic, message.text()?);
 }
+
+// Always disconnect when you're done: dropping a subscription is an unclean disconnect, so the
+// broker would send your Last Will.
+subscription.disconnect().await;
 ```
 
 `recv` reconnects on its own when the connection drops, with backoff up to 30 seconds, and
-subscribes again when the broker didn't keep the session.
+subscribes again when the broker didn't keep the session. Each message is acknowledged when you
+call `recv` for the next one (or `disconnect`), so a message you were still handling when the
+process died is delivered again to a persistent session.
 
 ## Configuration
 
@@ -154,8 +182,8 @@ subscribes again when the broker didn't keep the session.
 | `MQTT_PORT` | `1883`, or `8883` with TLS | |
 | `MQTT_USERNAME`, `MQTT_PASSWORD` | | |
 | `MQTT_CLIENT_ID` | random | For subscribers; publishes always use a random id |
-| `MQTT_TIMEOUT` | `10` | Seconds to wait for the broker. Fractions work |
-| `MQTT_KEEPALIVE` | `60` | Seconds |
+| `MQTT_TIMEOUT` | `10` | Seconds to wait for the broker, e.g. `0.5`. Must be more than 0 |
+| `MQTT_KEEPALIVE` | `60` | Seconds; at least 5 |
 | `MQTT_QOS` | `0` | Default QoS: `0`, `1` or `2` |
 | `MQTT_RETAIN` | `false` | Default retain flag |
 | `MQTT_CLEAN_SESSION` | `true` | `false` keeps a subscriber's session; needs `MQTT_CLIENT_ID` |
@@ -181,9 +209,10 @@ Each subscriber process needs its own client id: the broker disconnects a client
 connects with the same id. To spread messages across several workers, use a shared subscription
 (`$share/<group>/<filter>`) instead.
 
-> **Mosquitto:** with `per_listener_settings true`, Mosquitto 2.0.18 resumes the session but
-> doesn't queue messages for offline clients, so nothing arrives on reconnect. Persistent sessions
-> work with the default settings.
+> **Mosquitto:** with `per_listener_settings true` (even with a single anonymous listener),
+> Mosquitto 2.0.18 resumes the session but doesn't queue messages for the offline client, so
+> nothing arrives on reconnect. This happens with Mosquitto's own `mosquitto_sub` too. Persistent
+> sessions work without that setting.
 
 ### More than one broker
 
@@ -204,6 +233,13 @@ Application::configure().with_config(|config, _| {
 ```rust
 mqtt.publish("line/1/state", "running").on("factory").await?;
 ```
+
+### Limitations
+
+- Mutual TLS needs a CA file (`MQTT_CERT_FILE`); a client certificate can't be combined with the
+  system's trust store yet. For AWS IoT, download Amazon's root CA and point `MQTT_CERT_FILE` at it.
+- Publishes always connect with a random client id, so brokers that only accept specific client
+  ids can be used for subscribing but not yet for publishing.
 
 ## Testing
 
@@ -226,9 +262,13 @@ async fn the_light_goes_on(app: Application) {
 ```
 
 Available assertions: `assert_published`, `assert_published_payload`, `assert_published_where`,
-`assert_not_published`, `assert_published_count`, `assert_nothing_published`, `assert_queued`,
-`assert_queued_where`, `assert_nothing_queued` and `assert_subscribed`. A failing payload
-assertion lists what was published to that topic.
+`assert_published_on` (a named connection), `assert_not_published`, `assert_published_count`,
+`assert_nothing_published`, `assert_queued`, `assert_queued_where`, `assert_nothing_queued` and
+`assert_subscribed`. A failing assertion lists what was published instead.
+
+When your code runs inside the application (a request, command or job), the fake uses your MQTT
+configuration: connection defaults such as `MQTT_QOS` and `MQTT_RETAIN` apply, and an unknown
+connection name fails, exactly as in production.
 
 To test code that subscribes, feed the fake messages with `mqtt.deliver(Message::new(topic, payload))`.
 Fake subscriptions receive the delivered messages that match their filters.
@@ -240,24 +280,11 @@ speaking MQTT 3.1.1. This one adds MQTT 5 properties and reason codes, Last Will
 framework events for received messages, queued publishing, subscribing from code, an
 `mqtt:publish` command and a fuller fake.
 
-## Development
+## Contributing
 
-```shell
-cargo test                      # unit and package tests, no broker needed
-MQTT_E2E=1 cargo test           # also runs tests/broker.rs against Mosquitto on 127.0.0.1:1883
-```
-
-See `tests/broker.rs` for the optional auth and TLS broker variables.
-
-## Releasing
-
-Releases are published from CI. Bump `version` in `Cargo.toml` (and update `CHANGELOG.md`), then
-merge to `main`. Once every check passes, the `release` job publishes that version to crates.io and
-creates the matching `vX.Y.Z` tag and GitHub release. A version that's already on crates.io is
-skipped.
-
-It needs a crates.io API token (scopes `publish-new` and `publish-update`) saved as the
-`CARGO_REGISTRY_TOKEN` repository secret.
+Issues and pull requests are welcome on [GitHub](https://github.com/salmanzafar949/laravel-mqtt-rs).
+See [CONTRIBUTING.md](https://github.com/salmanzafar949/laravel-mqtt-rs/blob/main/CONTRIBUTING.md)
+for running the tests (including against a real broker) and how releases work.
 
 ## License
 

@@ -137,6 +137,32 @@ impl Mqtt {
         assert_recorded(&lock(&self.recorder().published), "published", topic, check);
     }
 
+    /// Assert a message was published to `topic` on the named connection.
+    #[track_caller]
+    pub fn assert_published_on(&self, connection: &str, topic: &str) {
+        let records = lock(&self.recorder().published);
+        let on_connection: Vec<&Record> = records
+            .iter()
+            .filter(|r| r.message.topic == topic)
+            .collect();
+
+        assert!(
+            on_connection
+                .iter()
+                .any(|record| record.connection == connection),
+            "no MQTT message was published to `{topic}` on the `{connection}` connection; it was published on: {}",
+            if on_connection.is_empty() {
+                "none".to_owned()
+            } else {
+                on_connection
+                    .iter()
+                    .map(|r| format!("`{}`", r.connection))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
+        );
+    }
+
     /// Assert nothing was published to `topic`.
     #[track_caller]
     pub fn assert_not_published(&self, topic: &str) {
@@ -305,13 +331,25 @@ impl PendingPublish {
                     self.retain.unwrap_or(connection.retain),
                 )
             }
-            Inner::Fake(_) => (
-                self.connection
-                    .clone()
-                    .unwrap_or_else(|| "default".to_owned()),
-                self.qos.unwrap_or_default(),
-                self.retain.unwrap_or(false),
-            ),
+            // Inside an application, the fake uses its MQTT configuration, so it applies the same
+            // defaults and rejects the same unknown connections as the real client.
+            Inner::Fake(_) => match app_config() {
+                Some(config) => {
+                    let (name, connection) = config.connection(self.connection.as_deref())?;
+                    (
+                        name.to_owned(),
+                        self.qos.unwrap_or(connection.qos),
+                        self.retain.unwrap_or(connection.retain),
+                    )
+                }
+                None => (
+                    self.connection
+                        .clone()
+                        .unwrap_or_else(|| "default".to_owned()),
+                    self.qos.unwrap_or_default(),
+                    self.retain.unwrap_or(false),
+                ),
+            },
         };
 
         let properties = self.properties.clone();
@@ -403,7 +441,10 @@ impl PendingSubscribe {
 
         match &*self.mqtt.inner {
             Inner::Fake(recorder) => {
-                let connection = self.connection.unwrap_or_else(|| "default".to_owned());
+                let connection = match app_config() {
+                    Some(config) => config.connection(self.connection.as_deref())?.0.to_owned(),
+                    None => self.connection.unwrap_or_else(|| "default".to_owned()),
+                };
                 lock(&recorder.subscriptions).push((connection.clone(), self.filters.clone()));
 
                 Ok(Subscription {
@@ -460,6 +501,9 @@ impl Subscription {
     }
 
     /// Wait for the next message.
+    ///
+    /// The previous message is acknowledged to the broker now, once you've finished with it. If
+    /// the process dies while handling a QoS 1 or 2 message, a persistent session gets it again.
     pub async fn recv(&mut self) -> Result<Message> {
         match &mut self.source {
             Source::Live(live) => live.recv().await,
@@ -492,7 +536,16 @@ impl Subscription {
         }
     }
 
-    /// Disconnect cleanly (the broker doesn't send the Last Will).
+    /// Don't acknowledge the message received last, so the broker redelivers it on reconnect
+    /// (persistent sessions only).
+    pub(crate) fn keep_unacknowledged(&mut self) {
+        if let Source::Live(live) = &mut self.source {
+            live.keep_unacknowledged();
+        }
+    }
+
+    /// Disconnect cleanly: acknowledge the message received last and disconnect, so the broker
+    /// doesn't send the Last Will. Dropping a subscription without this is an unclean disconnect.
     pub async fn disconnect(self) {
         if let Source::Live(live) = self.source {
             live.disconnect().await;
@@ -518,9 +571,15 @@ struct Recorder {
 }
 
 struct Record {
-    #[allow(dead_code)]
     connection: String,
     message: Message,
+}
+
+/// The application's MQTT configuration, when running inside an application.
+fn app_config() -> Option<MqttConfig> {
+    laravel::context::Context::current()?;
+
+    laravel::config().get::<MqttConfig>().cloned()
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -549,7 +608,20 @@ fn assert_recorded(records: &[Record], verb: &str, topic: &str, check: impl Fn(&
     }
 
     if on_topic.is_empty() {
-        panic!("no MQTT message was {verb} to `{topic}`");
+        let mut topics: Vec<&str> = records
+            .iter()
+            .map(|record| record.message.topic.as_str())
+            .collect();
+        topics.dedup();
+
+        if topics.is_empty() {
+            panic!("no MQTT message was {verb} to `{topic}`; nothing was {verb} at all");
+        }
+
+        panic!(
+            "no MQTT message was {verb} to `{topic}`; topics {verb} to: {}",
+            topics.join(", ")
+        );
     }
 
     let payloads: Vec<String> = on_topic

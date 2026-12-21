@@ -288,3 +288,82 @@ async fn the_publish_command_rejects_bad_input(app: Application) {
 
     mqtt.assert_nothing_published();
 }
+
+#[laravel::test]
+async fn a_keep_alive_below_5_seconds_stops_the_boot() {
+    let error = configure()
+        .with_envs([("MQTT_KEEPALIVE", "2")])
+        .create()
+        .boot()
+        .await
+        .expect_err("boot should fail");
+
+    assert!(error.to_string().contains("MQTT_KEEPALIVE"), "{error}");
+}
+
+#[laravel::test]
+async fn a_zero_or_negative_timeout_stops_the_boot() {
+    for value in ["0", "-1"] {
+        let error = configure()
+            .with_envs([("MQTT_TIMEOUT", value)])
+            .create()
+            .boot()
+            .await
+            .expect_err("boot should fail");
+
+        assert!(error.to_string().contains("MQTT_TIMEOUT"), "{error}");
+    }
+}
+
+#[laravel::test]
+async fn the_fake_applies_the_connection_defaults_like_the_real_client() -> laravel::Result<()> {
+    async fn switch_on(mqtt: laravel::container::Inject<Mqtt>) -> laravel::Result<&'static str> {
+        mqtt.publish("lights/hall", "on").await?;
+        Ok("on")
+    }
+
+    let app = configure()
+        .with_envs([("MQTT_QOS", "1"), ("MQTT_RETAIN", "true")])
+        .with_routing(|routing, _| {
+            routing.api(|route| {
+                route.post("/lights", switch_on);
+            });
+        })
+        .create();
+    let mqtt = app.swap(Mqtt::fake());
+
+    app.post("/api/lights").await.assert_ok();
+
+    // The connection's defaults apply, exactly as in production.
+    mqtt.assert_published_where("lights/hall", |message| {
+        message.qos == QoS::AtLeastOnce && message.retain
+    });
+    mqtt.assert_published_on("default", "lights/hall");
+
+    // And an unknown connection fails, as it would in production.
+    app.command("mqtt:publish x y --connection typo")
+        .await
+        .assert_failed();
+    mqtt.assert_not_published("x");
+
+    Ok(())
+}
+
+#[laravel::test(app = create)]
+async fn a_missing_topic_lists_what_was_published(app: Application) -> laravel::Result<()> {
+    let mqtt = app.swap(Mqtt::fake());
+    mqtt.publish("lights/hall", "on").await?;
+
+    let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        mqtt.assert_published("lights/kitchen")
+    }))
+    .expect_err("the assertion should fail");
+    let message = failure
+        .downcast_ref::<String>()
+        .cloned()
+        .unwrap_or_default();
+
+    assert!(message.contains("lights/hall"), "{message}");
+
+    Ok(())
+}

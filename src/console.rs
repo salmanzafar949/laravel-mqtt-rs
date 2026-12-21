@@ -1,9 +1,62 @@
 //! `mqtt:publish` and `mqtt:subscribe`.
 
-use laravel::console::{Console, command};
+use std::time::Duration;
+
+use laravel::console::{Console, Shutdown, command};
 use laravel::container::Inject;
 
-use crate::{Mqtt, MqttMessageReceived, QoS};
+use crate::{Message, Mqtt, MqttMessageReceived, QoS};
+
+/// How many times `mqtt:subscribe` dispatches a message's event before giving up on it.
+const DISPATCH_ATTEMPTS: u32 = 4;
+
+/// Dispatch `MqttMessageReceived`, retrying with backoff (1 s, 2 s, 4 s) when a listener or the
+/// queue fails. The message is acknowledged only after this returns. Returns `false` if a
+/// shutdown arrived first.
+async fn handle(connection: &str, message: &Message, shutdown: &Shutdown) -> bool {
+    let mut delay = Duration::from_secs(1);
+
+    for attempt in 1..=DISPATCH_ATTEMPTS {
+        let error = match MqttMessageReceived::new(connection, message)
+            .dispatch()
+            .await
+        {
+            Ok(()) => return true,
+            Err(error) => error,
+        };
+
+        if attempt == DISPATCH_ATTEMPTS {
+            tracing::error!(
+                topic = %message.topic,
+                connection,
+                attempts = DISPATCH_ATTEMPTS,
+                %error,
+                "giving up on an MQTT message: dispatching MqttMessageReceived kept failing"
+            );
+            laravel::report(error);
+
+            return true;
+        }
+
+        tracing::warn!(
+            topic = %message.topic,
+            connection,
+            attempt,
+            retry_in = ?delay,
+            %error,
+            "dispatching MqttMessageReceived failed; retrying"
+        );
+
+        tokio::select! {
+            () = tokio::time::sleep(delay) => {}
+            () = shutdown.wait() => return false,
+        }
+
+        delay *= 2;
+    }
+
+    true
+}
 
 /// Publish a message to an MQTT topic.
 #[command("mqtt:publish")]
@@ -119,8 +172,11 @@ pub async fn subscribe(
                 // Silenced by the console's global `--quiet`.
                 console.line(format!("[{}] {}", message.topic, String::from_utf8_lossy(&message.payload)));
 
-                if let Err(error) = MqttMessageReceived::new(subscription.connection(), &message).dispatch().await {
-                    laravel::report(error);
+                if !handle(subscription.connection(), &message, &shutdown).await {
+                    // Stopped before the message was handled: leave it unacknowledged, so a
+                    // persistent session gets it again.
+                    subscription.keep_unacknowledged();
+                    break;
                 }
             }
             () = shutdown.wait() => break,

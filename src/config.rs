@@ -18,6 +18,12 @@ use crate::topic::validate_topic;
 /// The largest packet MQTT can carry (a 4-byte remaining length plus the fixed header).
 const MAX_PACKET_SIZE: u32 = 268_435_460;
 
+/// Keep-alive intervals below this make rumqttc panic.
+const MIN_KEEP_ALIVE: Duration = Duration::from_secs(5);
+
+/// Messages a connection may have in flight. Publishes send one; subscribers only acknowledge.
+const OUTGOING_INFLIGHT: u16 = 16;
+
 /// MQTT quality of service.
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
@@ -265,10 +271,15 @@ impl ConnectionConfig {
         );
         let ca_file: Option<PathBuf> = env.get("MQTT_CERT_FILE");
         let tls = env.get("MQTT_TLS").unwrap_or(false) || ca_file.is_some();
+        // Zero or negative becomes ZERO, which `validate` reports at boot.
         let seconds = |key: &str, default: Duration| {
-            env.get::<f64>(key)
-                .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
-                .map_or(default, Duration::from_secs_f64)
+            env.get::<f64>(key).map_or(default, |seconds| {
+                if seconds.is_finite() && seconds > 0.0 {
+                    Duration::from_secs_f64(seconds)
+                } else {
+                    Duration::ZERO
+                }
+            })
         };
 
         let last_will = env
@@ -305,6 +316,19 @@ impl ConnectionConfig {
     }
 
     fn validate(&self) -> Result<()> {
+        if self.timeout.is_zero() {
+            return Err(Error::msg(
+                "the timeout (MQTT_TIMEOUT) must be more than 0 seconds",
+            ));
+        }
+
+        if self.keep_alive < MIN_KEEP_ALIVE {
+            return Err(Error::msg(format!(
+                "the keep-alive interval (MQTT_KEEPALIVE) must be at least {} seconds",
+                MIN_KEEP_ALIVE.as_secs()
+            )));
+        }
+
         if self.client_cert.is_some() != self.client_key.is_some() {
             return Err(Error::msg(
                 "a client certificate needs a private key, and the other way round",
@@ -313,7 +337,7 @@ impl ConnectionConfig {
 
         if self.client_cert.is_some() && self.ca_file.is_none() {
             return Err(Error::msg(
-                "mutual TLS needs MQTT_CERT_FILE (the broker's CA) as well",
+                "mutual TLS needs the broker's CA file as well (`ca_file`, MQTT_CERT_FILE)",
             ));
         }
 
@@ -337,10 +361,16 @@ impl ConnectionConfig {
     pub(crate) fn options(&self, client_id: &str, subscriber: bool) -> Result<MqttOptions> {
         let mut options = MqttOptions::new(client_id, &self.host, self.port);
 
-        options.set_keep_alive(self.keep_alive.max(Duration::from_secs(1)));
+        // Validated at boot; clamp anyway so a connection built in code can't panic in rumqttc.
+        options.set_keep_alive(self.keep_alive.max(MIN_KEEP_ALIVE));
         // rumqttc accepts only 10 KB packets by default; allow anything MQTT can carry.
         options.set_max_packet_size(Some(MAX_PACKET_SIZE));
-        options.set_connection_timeout(self.timeout.as_secs().max(1));
+        // Whole seconds only; round up so our own (exact) timeout fires first.
+        options.set_connection_timeout(self.timeout.as_secs_f64().ceil().max(1.0) as u64);
+        // rumqttc sizes its in-flight table for 65,535 messages (~13 MB) unless told otherwise.
+        options.set_outgoing_inflight_upper_limit(OUTGOING_INFLIGHT);
+        // Subscribers acknowledge a message once the application is done with it.
+        options.set_manual_acks(subscriber);
 
         if let Some(username) = &self.username {
             options.set_credentials(username, self.password.clone().unwrap_or_default());

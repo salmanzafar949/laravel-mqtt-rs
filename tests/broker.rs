@@ -361,3 +361,127 @@ async fn mutual_tls() {
     mtls.client_key = None;
     assert!(mqtt(mtls).publish("mtls/test", "nope").await.is_err());
 }
+
+#[tokio::test]
+async fn a_message_dropped_before_it_was_handled_is_redelivered() {
+    require_broker!();
+    let topic = unique("redeliver");
+    let mut subscriber = plain();
+    subscriber.client_id = Some(format!("lmq-redeliver-{}", std::process::id()));
+    subscriber.clean_session = false;
+    let subscriber = mqtt(subscriber);
+
+    let mut first = subscriber
+        .subscribe([topic.clone()])
+        .qos(QoS::AtLeastOnce)
+        .await
+        .unwrap();
+    mqtt(plain())
+        .publish(&topic, "important")
+        .qos(QoS::AtLeastOnce)
+        .await
+        .unwrap();
+    assert_eq!(recv(&mut first).await.text().unwrap(), "important");
+
+    // The process "dies" while handling it: no recv() of the next one, no disconnect().
+    drop(first);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let mut second = subscriber
+        .subscribe([topic.clone()])
+        .qos(QoS::AtLeastOnce)
+        .await
+        .unwrap();
+    assert_eq!(
+        recv(&mut second).await.text().unwrap(),
+        "important",
+        "unhandled message must come back"
+    );
+
+    // This time it's handled: disconnect() acknowledges it, so it doesn't come back again.
+    second.disconnect().await;
+    let mut third = subscriber
+        .subscribe([topic.clone()])
+        .qos(QoS::AtLeastOnce)
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), third.recv())
+            .await
+            .is_err()
+    );
+    third.disconnect().await;
+}
+
+fn peak_rss_kb() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            status
+                .lines()
+                .find(|line| line.starts_with("VmHWM:"))
+                .and_then(|line| line.split_whitespace().nth(1)?.parse().ok())
+        })
+        .unwrap_or(0)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_publishes_use_little_memory() {
+    require_broker!();
+    let mqtt = mqtt(plain());
+    let topic = unique("memory");
+    let before = peak_rss_kb();
+
+    let publishes: Vec<_> = (0..200)
+        .map(|i| {
+            let mqtt = mqtt.clone();
+            let topic = topic.clone();
+            tokio::spawn(async move {
+                mqtt.publish(topic, format!("m{i}"))
+                    .qos(QoS::AtLeastOnce)
+                    .await
+            })
+        })
+        .collect();
+
+    for publish in publishes {
+        publish.await.unwrap().unwrap();
+    }
+
+    let grown_mb = peak_rss_kb().saturating_sub(before) / 1024;
+    // Peak memory: each connection used to allocate ~13 MB (2.6 GB for 200); now a few KB each.
+    assert!(
+        grown_mb < 200,
+        "200 concurrent publishes grew memory by {grown_mb} MB"
+    );
+}
+
+#[tokio::test]
+async fn fractional_timeouts_are_exact() {
+    require_broker!();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut silent = ConnectionConfig::new("127.0.0.1");
+    silent.port = listener.local_addr().unwrap().port();
+
+    silent.timeout = Duration::from_millis(500);
+    let started = Instant::now();
+    let error = mqtt(silent.clone())
+        .publish("t", "m")
+        .await
+        .expect_err("should time out");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(900),
+        "publish took {elapsed:?}"
+    );
+    assert!(error.to_string().contains("didn't respond"), "{error}");
+
+    silent.timeout = Duration::from_millis(1500);
+    let started = Instant::now();
+    assert!(mqtt(silent).subscribe(["t"]).await.is_err());
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(1400) && elapsed < Duration::from_millis(1900),
+        "subscribe took {elapsed:?}"
+    );
+}

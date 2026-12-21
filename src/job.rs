@@ -8,8 +8,8 @@ use crate::{Message, Mqtt, QoS};
 
 /// Publishes a message from a queue worker. Dispatched by `mqtt.publish(..).queue()`.
 ///
-/// A failed publish returns an error, so the queue retries the job and records it as failed
-/// once it runs out of attempts.
+/// A failed publish is retried up to 5 times in all, waiting 5 s, 30 s, 2 min and 2 min between
+/// attempts, then recorded as failed.
 #[derive(Queueable)]
 pub struct PublishMqttMessage {
     pub connection: Option<String>,
@@ -41,7 +41,7 @@ impl PublishMqttMessage {
     }
 }
 
-#[job]
+#[job(tries = 5, backoff = [5.seconds(), 30.seconds(), 2.minutes()])]
 impl PublishMqttMessage {
     async fn handle(self, mqtt: Inject<Mqtt>) -> Result<()> {
         let mut publish = mqtt

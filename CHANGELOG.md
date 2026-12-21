@@ -3,7 +3,40 @@
 All notable changes to `laravel-mqtt-rs` are documented here. This project follows
 [Semantic Versioning](https://semver.org/); before 1.0, minor versions may break the API.
 
-## [0.1.0] - Unreleased
+## [Unreleased]
+
+Fixes from an independent end-user QA pass.
+
+### Fixed
+- **Memory:** each publish connection allocated an in-flight table for 65,535 messages (~13 MB),
+  so many concurrent publishes could exhaust memory. Connections now allocate a few KB.
+- **Queued publishes are retried:** `PublishMqttMessage` makes up to 5 attempts (backoff 5 s,
+  30 s, 2 min) before failing. It used to be attempted once, though the README said otherwise.
+- **`MQTT_KEEPALIVE` below 5** panicked on every connection; it's now rejected at boot.
+  `MQTT_TIMEOUT` of 0 or less is rejected at boot instead of silently becoming 10 seconds.
+- **Messages are acknowledged after they're handled:** a subscriber acknowledges a QoS 1/2
+  message only when it asks for the next one (or disconnects), so a message being handled when
+  the process dies is redelivered to a persistent session. `mqtt:subscribe` retries a failed
+  event dispatch (1, 2, 4 s) before giving up on the message, and doesn't acknowledge it if it's
+  stopped meanwhile.
+- **Timeouts are exact:** a failed publish no longer waits an extra second to disconnect, a
+  subscribe timeout is no longer rounded down to whole seconds, and an unreachable broker is
+  reported as "didn't respond" rather than "didn't acknowledge the message".
+- **The fake behaves like the real client** inside the application: it applies the connection's
+  default QoS and retain, and rejects unknown connection names.
+
+### Added
+- `assert_published_on(connection, topic)` on the fake. A failed `assert_published` lists the
+  topics that were published.
+- A warning naming the reason when the broker disconnects a subscriber, with a hint when another
+  client took over its client id.
+
+### Changed
+- README: delivery guarantees, throughput and broker queue limits, disconnecting subscriptions
+  you create in code, limitations, and corrected examples. Development and release notes moved
+  to CONTRIBUTING.md.
+
+## [0.1.0] - 2026-12-21
 
 First release, for Laravel for Rust 0.4.
 

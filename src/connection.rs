@@ -9,8 +9,8 @@ use bytes::Bytes;
 use laravel::{Error, Result};
 use rumqttc::Outgoing;
 use rumqttc::v5::mqttbytes::v5::{
-    Filter, Packet, PubAckReason, PubCompReason, PubRecReason, PublishProperties,
-    SubscribeReasonCode,
+    DisconnectReasonCode, Filter, Packet, PubAckReason, PubCompReason, PubRecReason, Publish,
+    PublishProperties, SubscribeReasonCode,
 };
 use rumqttc::v5::{AsyncClient, ConnectionError, Event, EventLoop};
 
@@ -48,6 +48,7 @@ pub(crate) async fn publish_once(config: &ConnectionConfig, message: Outbound) -
     let (client, mut events) = AsyncClient::new(options, CHANNEL_CAPACITY);
     let qos = message.qos;
     let topic = message.topic.clone();
+    let mut connected = false;
 
     let exchange = async {
         client
@@ -63,6 +64,7 @@ pub(crate) async fn publish_once(config: &ConnectionConfig, message: Outbound) -
 
         loop {
             match events.poll().await {
+                Ok(Event::Incoming(Packet::ConnAck(_))) => connected = true,
                 Ok(Event::Outgoing(Outgoing::Publish(_))) if qos == QoS::AtMostOnce => {
                     return Ok(());
                 }
@@ -112,13 +114,21 @@ pub(crate) async fn publish_once(config: &ConnectionConfig, message: Outbound) -
 
     let result = match tokio::time::timeout(config.timeout, exchange).await {
         Ok(result) => result,
-        Err(_) => Err(Error::msg(format!(
+        Err(_) if connected => Err(Error::msg(format!(
             "the MQTT broker at {}:{} didn't acknowledge the message on `{topic}` within {:?}",
+            config.host, config.port, config.timeout
+        ))),
+        Err(_) => Err(Error::msg(format!(
+            "the MQTT broker at {}:{} didn't respond within {:?}",
             config.host, config.port, config.timeout
         ))),
     };
 
-    disconnect(&client, &mut events).await;
+    // Say goodbye only on success: after a failure the broker isn't listening, and waiting for
+    // it would stretch the timeout.
+    if result.is_ok() {
+        disconnect(&client, &mut events).await;
+    }
 
     result
 }
@@ -168,11 +178,16 @@ async fn disconnect(client: &AsyncClient, events: &mut EventLoop) {
 ///
 /// rumqttc reconnects on the next poll after the connection drops; this resubscribes when the
 /// broker didn't keep the session and backs off between failed attempts.
+///
+/// Messages are acknowledged only once the caller is done with them: when it asks for the next
+/// one, or disconnects. A message being handled when the process dies is redelivered (with a
+/// persistent session) instead of lost.
 pub(crate) struct Live {
     client: AsyncClient,
     events: EventLoop,
     filters: Vec<Filter>,
-    buffered: VecDeque<Message>,
+    buffered: VecDeque<Publish>,
+    unacked: Option<Publish>,
     host: String,
     config: ConnectionConfig,
     backoff: Duration,
@@ -197,6 +212,7 @@ impl Live {
             events,
             filters,
             buffered: VecDeque::new(),
+            unacked: None,
             host: format!("{}:{}", config.host, config.port),
             config: config.clone(),
             backoff: Duration::from_secs(1),
@@ -234,19 +250,20 @@ impl Live {
 
                     return Ok(());
                 }
-                Ok(Event::Incoming(Packet::Publish(publish))) => {
-                    self.buffered.push_back(Message::from_publish(&publish))
-                }
+                Ok(Event::Incoming(Packet::Publish(publish))) => self.buffered.push_back(publish),
                 Ok(_) => {}
                 Err(error) => return Err(connection_failed(&self.host, &self.config, &error)),
             }
         }
     }
 
-    /// The next message. Reconnects (with backoff) when the connection drops.
+    /// The next message, after acknowledging the previous one. Reconnects (with backoff) when
+    /// the connection drops.
     pub(crate) async fn recv(&mut self) -> Result<Message> {
-        if let Some(message) = self.buffered.pop_front() {
-            return Ok(message);
+        self.ack().await;
+
+        if let Some(publish) = self.buffered.pop_front() {
+            return Ok(self.hand_out(publish));
         }
 
         loop {
@@ -254,7 +271,20 @@ impl Live {
                 Ok(Event::Incoming(Packet::Publish(publish))) => {
                     self.backoff = Duration::from_secs(1);
 
-                    return Ok(Message::from_publish(&publish));
+                    return Ok(self.hand_out(publish));
+                }
+                Ok(Event::Incoming(Packet::Disconnect(disconnect))) => {
+                    let hint = if disconnect.reason_code == DisconnectReasonCode::SessionTakenOver {
+                        " (another client connected with the same client id)"
+                    } else {
+                        ""
+                    };
+
+                    tracing::warn!(
+                        broker = %self.host,
+                        reason = ?disconnect.reason_code,
+                        "the MQTT broker disconnected this subscriber{hint}"
+                    );
                 }
                 Ok(Event::Incoming(Packet::ConnAck(ack))) => {
                     tracing::warn!(broker = %self.host, "reconnected to the MQTT broker");
@@ -270,6 +300,8 @@ impl Live {
                 }
                 Ok(_) => {}
                 Err(error) => {
+                    // Its packet id belongs to the dead connection; the broker redelivers it.
+                    self.unacked = None;
                     tracing::warn!(broker = %self.host, %error, retry_in = ?self.backoff, "lost the MQTT connection; reconnecting");
                     tokio::time::sleep(self.backoff).await;
                     self.backoff = (self.backoff * 2).min(MAX_BACKOFF);
@@ -278,7 +310,34 @@ impl Live {
         }
     }
 
+    /// Remember `publish` to acknowledge later (QoS 0 needs no acknowledgement).
+    fn hand_out(&mut self, publish: Publish) -> Message {
+        let message = Message::from_publish(&publish);
+
+        if publish.qos != rumqttc::v5::mqttbytes::QoS::AtMostOnce {
+            self.unacked = Some(publish);
+        }
+
+        message
+    }
+
+    /// Leave the message handed out last unacknowledged.
+    pub(crate) fn keep_unacknowledged(&mut self) {
+        self.unacked = None;
+    }
+
+    /// Acknowledge the message handed out last, if any.
+    async fn ack(&mut self) {
+        if let Some(publish) = self.unacked.take()
+            && let Err(error) = self.client.ack(&publish).await
+        {
+            tracing::warn!(broker = %self.host, %error, "couldn't acknowledge an MQTT message");
+        }
+    }
+
+    /// Acknowledge the last message and disconnect cleanly (no Last Will).
     pub(crate) async fn disconnect(mut self) {
+        self.ack().await;
         disconnect(&self.client, &mut self.events).await;
     }
 }
