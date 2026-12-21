@@ -1,0 +1,174 @@
+//! The `mqtt` notification channel: send framework notifications as MQTT messages.
+
+use std::time::Duration;
+
+use laravel::container::resolve;
+use laravel::notification;
+use laravel::{Error, Result};
+use serde::{Deserialize, Serialize};
+
+use crate::topic::validate_topic;
+use crate::{Mqtt, QoS};
+
+/// The MQTT notification channel.
+///
+/// Add a `#[via(MqttChannel)]` method returning an [`MqttNotification`] to a notification, and
+/// implement `Receives<MqttChannel>` on the notifiable to give the topic it receives on:
+///
+/// ```ignore
+/// use laravel::notification::{self, Receives};
+/// use laravel_mqtt::{MqttChannel, MqttNotification};
+///
+/// #[notification]
+/// impl DeviceAlert {
+///     #[via(MqttChannel)]
+///     fn mqtt(&self, _device: &Device) -> MqttNotification {
+///         MqttNotification::new(self.text.clone())
+///     }
+/// }
+///
+/// impl Receives<MqttChannel> for Device {
+///     fn route(&self) -> Option<String> {
+///         Some(format!("devices/{}/alerts", self.id))
+///     }
+/// }
+/// ```
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MqttChannel;
+
+/// The MQTT message a notification sends: a payload, plus optionally its own topic, QoS,
+/// retain flag, connection and MQTT 5 properties. Unset options use the connection's defaults.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MqttNotification {
+    /// The payload.
+    pub payload: Vec<u8>,
+    /// A topic to use instead of the notifiable's route.
+    pub topic: Option<String>,
+    /// QoS level: 0, 1 or 2.
+    pub qos: Option<u8>,
+    /// Whether the broker retains the message.
+    pub retain: Option<bool>,
+    /// A named connection to publish on.
+    pub connection: Option<String>,
+    /// MQTT 5 content type.
+    pub content_type: Option<String>,
+    /// MQTT 5 user properties.
+    pub user_properties: Vec<(String, String)>,
+    /// MQTT 5 message expiry, in seconds.
+    pub expiry_seconds: Option<u32>,
+}
+
+impl MqttNotification {
+    /// A message with `payload`, sent to the notifiable's topic.
+    pub fn new(payload: impl Into<Vec<u8>>) -> Self {
+        Self {
+            payload: payload.into(),
+            ..Self::default()
+        }
+    }
+
+    /// A message whose payload is `value` encoded as JSON, with content type
+    /// `application/json`.
+    pub fn json<T: Serialize + ?Sized>(value: &T) -> Result<Self> {
+        let payload = serde_json::to_vec(value)
+            .map_err(|error| Error::msg(format!("couldn't encode the MQTT payload: {error}")))?;
+
+        Ok(Self::new(payload).content_type("application/json"))
+    }
+
+    /// Publish to `topic` instead of the notifiable's route.
+    pub fn topic(mut self, topic: impl Into<String>) -> Self {
+        self.topic = Some(topic.into());
+        self
+    }
+
+    /// The quality of service.
+    pub fn qos(mut self, qos: QoS) -> Self {
+        self.qos = Some(qos.level());
+        self
+    }
+
+    /// Whether the broker retains the message.
+    pub fn retain(mut self, retain: bool) -> Self {
+        self.retain = Some(retain);
+        self
+    }
+
+    /// Publish on a named connection.
+    pub fn on(mut self, connection: impl Into<String>) -> Self {
+        self.connection = Some(connection.into());
+        self
+    }
+
+    /// MQTT 5 content type.
+    pub fn content_type(mut self, content_type: impl Into<String>) -> Self {
+        self.content_type = Some(content_type.into());
+        self
+    }
+
+    /// MQTT 5 user property.
+    pub fn user_property(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.user_properties.push((key.into(), value.into()));
+        self
+    }
+
+    /// MQTT 5: the broker drops the message if it isn't delivered within `ttl`.
+    pub fn expires_in(mut self, ttl: Duration) -> Self {
+        self.expiry_seconds = Some(u32::try_from(ttl.as_secs()).unwrap_or(u32::MAX).max(1));
+        self
+    }
+
+    /// The payload as UTF-8 text, if it is. Handy in tests.
+    pub fn text(&self) -> Option<&str> {
+        std::str::from_utf8(&self.payload).ok()
+    }
+}
+
+#[notification::channel(name = "mqtt")]
+impl MqttChannel {
+    async fn send(topic: String, message: MqttNotification) -> Result<()> {
+        let mqtt = resolve::<Mqtt>().await?;
+        let topic = message.topic.clone().unwrap_or(topic);
+        let mut publish = mqtt.publish(topic, message.payload);
+
+        if let Some(level) = message.qos {
+            publish = publish.qos(QoS::try_from(level)?);
+        }
+
+        if let Some(retain) = message.retain {
+            publish = publish.retain(retain);
+        }
+
+        if let Some(connection) = message.connection {
+            publish = publish.on(connection);
+        }
+
+        if let Some(content_type) = message.content_type {
+            publish = publish.content_type(content_type);
+        }
+
+        for (key, value) in message.user_properties {
+            publish = publish.user_property(key, value);
+        }
+
+        if let Some(seconds) = message.expiry_seconds {
+            publish = publish.expires_in(Duration::from_secs(u64::from(seconds)));
+        }
+
+        publish.await
+    }
+
+    /// Runs as the notification is built, so a bad message fails where it's sent (and in
+    /// tests), not later on a queue worker.
+    fn check(message: &MqttNotification) -> Result<()> {
+        if let Some(topic) = &message.topic {
+            validate_topic(topic)?;
+        }
+
+        if let Some(level) = message.qos {
+            QoS::try_from(level)?;
+        }
+
+        Ok(())
+    }
+}

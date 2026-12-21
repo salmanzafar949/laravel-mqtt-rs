@@ -33,6 +33,7 @@ for Laravel (PHP). Built on [`rumqttc`](https://github.com/bytebeamio/rumqtt)'s 
 - **Last Will**, **persistent sessions**, **TLS** with a private CA, and **mutual TLS** with
   client certificates.
 - **Named connections** for more than one broker.
+- **Notification channel**: send framework notifications as MQTT messages, sent or queued.
 - **`mqtt:publish`** and **`mqtt:subscribe`** commands.
 - **A fake** with assertions on publishes, queued publishes and subscriptions, which can also feed
   messages to subscribers.
@@ -186,6 +187,58 @@ subscription.disconnect().await;
 subscribes again when the broker didn't keep the session. Each message is acknowledged when you
 call `recv` for the next one (or `disconnect`), so a message you were still handling when the
 process died is delivered again to a persistent session.
+
+## Notifications
+
+Send [notifications](https://laravel.com/rust) over MQTT next to email, SMS and Slack. Add a
+`#[via(MqttChannel)]` method that builds an `MqttNotification`:
+
+```rust
+use laravel::notification;
+use laravel_mqtt::{MqttChannel, MqttNotification, QoS};
+
+pub struct DoorOpened {
+    pub door: String,
+}
+
+#[notification]
+impl DoorOpened {
+    #[via(MqttChannel)]
+    fn mqtt(&self, _device: &Device) -> MqttNotification {
+        MqttNotification::new(format!("{} is open", self.door)).qos(QoS::AtLeastOnce)
+    }
+}
+```
+
+The notifiable says which topic it receives on. Returning `None` skips the channel for it:
+
+```rust
+use laravel::notification::Receives;
+use laravel_mqtt::MqttChannel;
+
+impl Receives<MqttChannel> for Device {
+    fn route(&self) -> Option<String> {
+        Some(format!("devices/{}/alerts", self.id))
+    }
+}
+```
+
+Then send or queue it as usual:
+
+```rust
+notification::to(&device).send(DoorOpened { door: "front".into() }).await?;
+notification::to(&device).queue(DoorOpened { door: "back".into() }).await?;
+```
+
+`MqttNotification` also takes `.topic(..)` to publish somewhere other than the notifiable's
+topic, `.retain(..)`, `.on(..)` for a named connection, MQTT 5 `.content_type(..)`,
+`.user_property(..)` and `.expires_in(..)`, and `MqttNotification::json(&value)?` for a JSON
+payload. Unset options use the connection's defaults. An invalid topic or QoS fails when the
+notification is built, not later on a queue worker. A queued notification whose publish fails is
+retried by the queue.
+
+In tests, `app.swap(Mqtt::fake())` records what notifications publish, and the framework's
+`notification::fake()` exposes the built message with `sent.message::<MqttChannel>()`.
 
 ## Configuration
 

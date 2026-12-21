@@ -131,7 +131,7 @@ jobs:
           MQTT_E2E_TLS_PORT: '8883'
           MQTT_E2E_MTLS_PORT: '8884'
           MQTT_E2E_SMALL_PORT: '1890'
-        run: MQTT_E2E_CERTS="$RUNNER_TEMP/certs" cargo test --test broker
+        run: MQTT_E2E_CERTS="$RUNNER_TEMP/certs" cargo test --test broker --test notifications
 
   release:
     name: Publish to crates.io

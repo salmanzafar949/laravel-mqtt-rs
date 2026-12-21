@@ -3,6 +3,15 @@
 All notable changes to `laravel-mqtt-rs` are documented here. This project follows
 [Semantic Versioning](https://semver.org/); before 1.0, minor versions may break the API.
 
+## [0.4.0] - 2026-12-21
+
+### Added
+- **Notification channel:** `MqttChannel` and `MqttNotification` send framework notifications as
+  MQTT messages. Add a `#[via(MqttChannel)]` method to a notification and implement
+  `Receives<MqttChannel>` on the notifiable to give its topic. Works with sent and queued
+  notifications; messages can set their own topic, QoS, retain flag, connection and MQTT 5
+  properties, and an invalid topic or QoS fails when the notification is built.
+
 ## [0.3.0] - 2026-12-21
 
 ### Changed
