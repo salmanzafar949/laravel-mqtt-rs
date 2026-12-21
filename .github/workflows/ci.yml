@@ -61,30 +61,41 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y mosquitto mosquitto-clients
-          C="$RUNNER_TEMP/certs"
-          mosquitto_passwd -b -c "$RUNNER_TEMP/passwd" alice s3cret
-          chmod 644 "$RUNNER_TEMP/passwd"
-          cat > "$RUNNER_TEMP/mosquitto.conf" <<CONF
+          # The package starts a service on 1883, and AppArmor only lets mosquitto read
+          # files under /etc/mosquitto, so replace the service with our own config there.
+          sudo systemctl stop mosquitto
+          D=/etc/mosquitto/ci
+          sudo mkdir -p "$D"
+          sudo cp "$RUNNER_TEMP/certs/ca.crt" "$RUNNER_TEMP/certs/server.crt" "$RUNNER_TEMP/certs/server.key" "$D/"
+          sudo mosquitto_passwd -b -c "$D/passwd" alice s3cret
+          sudo chown -R mosquitto:mosquitto "$D"
+          sudo tee /etc/mosquitto/ci.conf > /dev/null <<CONF
           per_listener_settings true
           listener 1883 127.0.0.1
           allow_anonymous true
           listener 1884 127.0.0.1
           allow_anonymous false
-          password_file $RUNNER_TEMP/passwd
+          password_file $D/passwd
           listener 8883 127.0.0.1
           allow_anonymous true
-          cafile $C/ca.crt
-          certfile $C/server.crt
-          keyfile $C/server.key
+          cafile $D/ca.crt
+          certfile $D/server.crt
+          keyfile $D/server.key
           listener 8884 127.0.0.1
           allow_anonymous true
-          cafile $C/ca.crt
-          certfile $C/server.crt
-          keyfile $C/server.key
+          cafile $D/ca.crt
+          certfile $D/server.crt
+          keyfile $D/server.key
           require_certificate true
           CONF
-          mosquitto -c "$RUNNER_TEMP/mosquitto.conf" -d
+          sudo mosquitto -c /etc/mosquitto/ci.conf -d
           for i in $(seq 1 10); do mosquitto_pub -V 5 -h 127.0.0.1 -p 1883 -t ci/ping -m up && break; sleep 1; done
+          # Fail here, not in the tests, if a listener didn't come up.
+          mosquitto_pub -V 5 -h 127.0.0.1 -p 1883 -t ci/ping -m up
+          mosquitto_pub -V 5 -h 127.0.0.1 -p 1884 -u alice -P s3cret -t ci/ping -m up
+          mosquitto_pub -V 5 -h localhost -p 8883 --cafile "$RUNNER_TEMP/certs/ca.crt" -t ci/ping -m up
+          mosquitto_pub -V 5 -h localhost -p 8884 --cafile "$RUNNER_TEMP/certs/ca.crt" \
+            --cert "$RUNNER_TEMP/certs/client.crt" --key "$RUNNER_TEMP/certs/client.key" -t ci/ping -m up
 
       - name: Broker tests
         env:
