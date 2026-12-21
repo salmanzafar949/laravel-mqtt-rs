@@ -1,5 +1,14 @@
 # laravel-mqtt-rs
 
+[![Crates.io](https://img.shields.io/crates/v/laravel-mqtt-rs.svg)](https://crates.io/crates/laravel-mqtt-rs)
+[![Downloads](https://img.shields.io/crates/d/laravel-mqtt-rs.svg)](https://crates.io/crates/laravel-mqtt-rs)
+[![Docs.rs](https://img.shields.io/docsrs/laravel-mqtt-rs)](https://docs.rs/laravel-mqtt-rs)
+[![CI](https://github.com/salmanzafar949/laravel-mqtt-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/salmanzafar949/laravel-mqtt-rs/actions/workflows/ci.yml)
+[![MSRV](https://img.shields.io/crates/msrv/laravel-mqtt-rs.svg)](https://github.com/salmanzafar949/laravel-mqtt-rs/blob/main/Cargo.toml)
+[![Laravel for Rust](https://img.shields.io/badge/Laravel%20for%20Rust-0.4-f9322c.svg)](https://laravel.com/rust)
+[![MQTT 5](https://img.shields.io/badge/MQTT-5-660066.svg)](https://mqtt.org)
+[![License: MIT](https://img.shields.io/crates/l/laravel-mqtt-rs.svg)](LICENSE)
+
 MQTT 5 for [Laravel for Rust](https://laravel.com/rust): publish and subscribe, handle received
 messages as framework events, queue publishes, and test with a fake.
 
