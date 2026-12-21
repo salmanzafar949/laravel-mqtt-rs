@@ -117,8 +117,8 @@ any time spent connecting or waiting behind other publishes. A publish that time
 reach the broker (the error says whether it may), so a retry can deliver it twice; QoS 1 allows
 duplicates anyway. If the broker has also gone quiet, the connection may be dead without the
 network noticing, so it's retired: new publishes get a new connection, and the old one is closed
-once its publishes are settled, or after another `MQTT_TIMEOUT`. A message larger than the
-broker accepts is refused before it's sent.
+once its publishes are settled, or after another `MQTT_TIMEOUT`. Over MQTT 5, a message larger
+than the broker accepts is refused before it's sent.
 
 ### Queued publishing
 
@@ -287,9 +287,10 @@ topic, `.retain(..)`, `.on(..)` for a named connection, MQTT 5 `.content_type(..
 `.user_property(..)` and `.expires_in(..)`, and `MqttNotification::json(&value)?` for a JSON
 payload (which also sets the content type to `application/json`). Unset options use the
 connection's defaults. An invalid topic, QoS or connection name fails when the notification is
-built, not later on a queue worker, and so do MQTT 5 properties on an
-[MQTT 3.1.1](#mqtt-311) connection (where `json` leaves its content type out). A queued notification needs a running queue worker (and, as
-for any queued notification, `APP_KEY` set); if its publish fails, the queue retries it.
+built, not later on a queue worker, and so do MQTT 5 properties on an [MQTT 3.1.1](#mqtt-311)
+connection (where `json` leaves its content type out). A queued notification needs a running
+queue worker (and, as for any queued notification, `APP_KEY` set); if its publish fails, the
+queue retries it.
 
 In tests, `app.swap(Mqtt::fake())` records what notifications publish, and the framework's
 `notification::fake()` exposes the built message with `sent.message::<MqttChannel>()`.
@@ -301,7 +302,7 @@ In tests, `app.swap(Mqtt::fake())` records what notifications publish, and the f
 | `MQTT_HOST` | `127.0.0.1` | |
 | `MQTT_PORT` | `1883`, or `8883` with TLS | |
 | `MQTT_PROTOCOL` | `5` | `5` or `3.1.1` ([MQTT 3.1.1](#mqtt-311)) |
-| `MQTT_MAX_INFLIGHT` | `20` | MQTT 3.1.1: publishes awaiting acknowledgement at once; at most the broker's limit |
+| `MQTT_MAX_INFLIGHT` | `20` | MQTT 3.1.1: publishes awaiting acknowledgement at once, 1 to 100; at most the broker's limit |
 | `MQTT_USERNAME`, `MQTT_PASSWORD` | | |
 | `MQTT_CLIENT_ID` | random | For subscribers; publishes always use a random id |
 | `MQTT_TIMEOUT` | `10` | Seconds to wait for the broker, e.g. `0.5`. Must be more than 0 |
@@ -391,9 +392,9 @@ messages as usual. What MQTT 3.1.1 can't do:
 
 - **Message properties.** User properties, a content type, a response topic, correlation data and
   a message expiry need MQTT 5. A publish or notification that sets any of them on an MQTT 3.1.1
-  connection fails with an error, instead of quietly losing them. The one exception is the
-  content type `MqttNotification::json` sets on its own, which is left out. Received messages
-  have no properties.
+  connection fails with an error, instead of quietly losing them. The one exception is a
+  notification's content type of `application/json` (which `MqttNotification::json` sets on its
+  own): it's left out. Received messages have no properties.
 - **Reason codes.** A broker can't refuse a publish in MQTT 3.1.1, so a QoS 1 or 2 publish that
   returns `Ok` means the broker received it, not that it accepted it. Mosquitto, for one,
   acknowledges a publish its ACL denies, or one over its in-flight limit, and then drops it. So

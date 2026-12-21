@@ -418,7 +418,7 @@ impl WireError {
 
         if !connected && config.protocol == Protocol::V5 && (wrong_protocol || self.hung_up()) {
             return Error::msg(format!(
-                "{error} (if the broker only speaks MQTT 3.1.1, set MQTT_PROTOCOL=3.1.1)"
+                "{error} (the broker hung up before accepting the connection: check the port and TLS settings, and if the broker only speaks MQTT 3.1.1, set `protocol` / MQTT_PROTOCOL=3.1.1)"
             ));
         }
 

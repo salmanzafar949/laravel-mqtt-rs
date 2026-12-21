@@ -37,7 +37,7 @@ use crate::wire::{self, Client, Events, Outcome, Role, WireEvent};
 use crate::{ConnectionConfig, Protocol, QoS};
 
 /// Publishes a connection may have unacknowledged at once (the broker may allow fewer).
-const IN_FLIGHT: u16 = 100;
+const IN_FLIGHT: u16 = crate::config::MAX_INFLIGHT;
 
 /// Publishes that may wait in rumqttc's queue before callers wait to add more.
 const QUEUE_CAPACITY: usize = 256;

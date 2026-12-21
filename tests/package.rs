@@ -539,13 +539,18 @@ async fn the_protocol_comes_from_the_environment() {
 }
 
 #[laravel::test]
-async fn a_zero_in_flight_limit_stops_the_boot() {
-    let error = configure()
-        .with_envs([("MQTT_MAX_INFLIGHT", "0")])
-        .create()
-        .boot()
-        .await
-        .expect_err("boot should fail");
+async fn an_in_flight_limit_outside_1_to_100_stops_the_boot() {
+    for value in ["0", "101"] {
+        let error = configure()
+            .with_envs([("MQTT_MAX_INFLIGHT", value)])
+            .create()
+            .boot()
+            .await
+            .expect_err("boot should fail");
 
-    assert!(error.to_string().contains("MQTT_MAX_INFLIGHT"), "{error}");
+        assert!(
+            error.to_string().contains("MQTT_MAX_INFLIGHT"),
+            "{value}: {error}"
+        );
+    }
 }

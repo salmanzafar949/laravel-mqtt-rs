@@ -21,6 +21,8 @@ const MAX_PACKET_SIZE: u32 = 268_435_460;
 const MIN_KEEP_ALIVE: Duration = Duration::from_secs(5);
 /// Unacknowledged QoS 1 and 2 messages a broker may send a subscriber at once.
 pub(crate) const RECEIVE_MAXIMUM: u16 = 64;
+/// The most publishes a connection keeps awaiting acknowledgement at once.
+pub(crate) const MAX_INFLIGHT: u16 = 100;
 /// MQTT carries the keep-alive interval in 16 bits.
 const MAX_KEEP_ALIVE: Duration = Duration::from_secs(65_535);
 
@@ -267,7 +269,7 @@ pub struct ConnectionConfig {
     /// The protocol version (`MQTT_PROTOCOL`: `5`, the default, or `3.1.1`).
     pub protocol: Protocol,
     /// Over MQTT 3.1.1, how many QoS 1 and 2 publishes may await their acknowledgement at once
-    /// (`MQTT_MAX_INFLIGHT`, default 20). Keep it at or below the broker's limit (Mosquitto's
+    /// (`MQTT_MAX_INFLIGHT`, 1 to 100, default 20). Keep it at or below the broker's limit (Mosquitto's
     /// `max_inflight_messages`, 20 by default): an MQTT 3.1.1 broker can't announce it, and
     /// drops what's over it while still acknowledging it. MQTT 5 brokers announce their limit,
     /// so it isn't used there.
@@ -394,10 +396,10 @@ impl ConnectionConfig {
             return Err(Error::msg("the port (`port`, MQTT_PORT) can't be 0"));
         }
 
-        if self.max_inflight == 0 {
-            return Err(Error::msg(
-                "the in-flight limit (`max_inflight`, MQTT_MAX_INFLIGHT) must be at least 1",
-            ));
+        if !(1..=MAX_INFLIGHT).contains(&self.max_inflight) {
+            return Err(Error::msg(format!(
+                "the in-flight limit (`max_inflight`, MQTT_MAX_INFLIGHT) must be from 1 to {MAX_INFLIGHT}"
+            )));
         }
 
         if self.timeout.is_zero() {
