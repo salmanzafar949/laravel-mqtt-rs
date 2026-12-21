@@ -34,7 +34,7 @@ use tokio::time::Instant;
 
 use crate::connection::{Outbound, random_client_id, refused, rejected};
 use crate::wire::{self, Client, Events, Outcome, Role, WireEvent};
-use crate::{ConnectionConfig, QoS};
+use crate::{ConnectionConfig, Protocol, QoS};
 
 /// Publishes a connection may have unacknowledged at once (the broker may allow fewer).
 const IN_FLIGHT: u16 = 100;
@@ -215,13 +215,18 @@ impl Link {
     fn open(config: &ConnectionConfig, broker: &str) -> Result<Arc<Self>> {
         config.validate()?;
 
+        // An MQTT 5 broker announces how many publishes it takes at once (the window shrinks to
+        // fit at CONNACK); an MQTT 3.1.1 broker can't, so its limit has to be configured.
+        let in_flight = match config.protocol {
+            Protocol::V311 => config.max_inflight.min(IN_FLIGHT),
+            _ => IN_FLIGHT,
+        };
+
         // Room for every permit, plus the DISCONNECT: queueing never has to wait.
         let (client, events) = wire::open(
             config,
             &random_client_id(),
-            Role::Publisher {
-                in_flight: IN_FLIGHT,
-            },
+            Role::Publisher { in_flight },
             QUEUE_CAPACITY + 8,
         )?;
         let (state_tx, state) = watch::channel(State::Connecting);
@@ -238,7 +243,13 @@ impl Link {
             close: Notify::new(),
         });
 
-        tokio::spawn(drive(events, Arc::clone(&shared), state_tx, config.clone()));
+        tokio::spawn(drive(
+            events,
+            Arc::clone(&shared),
+            state_tx,
+            config.clone(),
+            in_flight,
+        ));
 
         Ok(Arc::new(Self {
             shared,
@@ -389,10 +400,11 @@ async fn drive(
     shared: Arc<Shared>,
     state: watch::Sender<State>,
     config: ConnectionConfig,
+    in_flight: u16,
 ) {
     let broker = shared.broker.clone();
     // rumqttc's in-flight window: our limit, or the broker's receive maximum if lower.
-    let mut window = IN_FLIGHT;
+    let mut window = in_flight;
     // In-flight slots lost to rejected QoS 2 publishes.
     let mut leaked = 0u16;
 
@@ -410,7 +422,11 @@ async fn drive(
             Err(error) if error.is_requests_done() => {
                 break format!("the connection to the MQTT broker at {broker} was closed");
             }
-            Err(error) => break error.describe(&broker, &config).to_string(),
+            Err(error) => {
+                break error
+                    .describe(&broker, &config, shared.connected.load(Ordering::SeqCst))
+                    .to_string();
+            }
         };
 
         if event.is_incoming() {
@@ -423,7 +439,7 @@ async fn drive(
                 receive_max,
                 ..
             } => {
-                window = receive_max.unwrap_or(IN_FLIGHT).clamp(1, IN_FLIGHT);
+                window = receive_max.unwrap_or(in_flight).clamp(1, in_flight);
                 shared.connected.store(true, Ordering::SeqCst);
                 let _ = state.send(State::Up {
                     max_packet: *max_packet,

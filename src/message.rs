@@ -6,6 +6,27 @@ use serde::de::DeserializeOwned;
 
 use crate::{Protocol, QoS};
 
+/// For an MQTT 3.1.1 connection: what's wrong with the MQTT 5 properties that are `used`
+/// (`(used, name)` pairs), worded to follow "has", or `None` when none is used.
+pub(crate) fn mqtt5_only(used: &[(bool, &str)], connection: &str) -> Option<String> {
+    let names: Vec<&str> = used
+        .iter()
+        .filter_map(|&(used, name)| used.then_some(name))
+        .collect();
+
+    let (listed, verb) = match names.as_slice() {
+        [] => return None,
+        // Only "user properties" is plural on its own.
+        [one] if one.ends_with("properties") => ((*one).to_owned(), "need"),
+        [one] => ((*one).to_owned(), "needs"),
+        [rest @ .., last] => (format!("{} and {last}", rest.join(", ")), "need"),
+    };
+
+    Some(format!(
+        "{listed}, which {verb} MQTT 5, but the `{connection}` connection uses MQTT 3.1.1 (`protocol`, MQTT_PROTOCOL)"
+    ))
+}
+
 /// An MQTT message: topic, payload and its MQTT 5 properties.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -96,26 +117,21 @@ impl Message {
             return Ok(());
         }
 
-        let used: Vec<&str> = [
+        let used = [
             (!self.user_properties.is_empty(), "user properties"),
             (self.content_type.is_some(), "a content type"),
             (self.response_topic.is_some(), "a response topic"),
             (self.correlation_data.is_some(), "correlation data"),
             (self.expiry_seconds.is_some(), "a message expiry"),
-        ]
-        .into_iter()
-        .filter_map(|(used, name)| used.then_some(name))
-        .collect();
+        ];
 
-        if used.is_empty() {
-            return Ok(());
+        match mqtt5_only(&used, connection) {
+            Some(problem) => Err(Error::msg(format!(
+                "the MQTT message on `{}` has {problem}",
+                crate::topic::shorten(&self.topic)
+            ))),
+            None => Ok(()),
         }
-
-        Err(Error::msg(format!(
-            "the MQTT message on `{}` has {}, which need MQTT 5, but the `{connection}` connection uses MQTT 3.1.1 (MQTT_PROTOCOL)",
-            crate::topic::shorten(&self.topic),
-            used.join(", ")
-        )))
     }
 
     /// A message received over MQTT 3.1.1, which carries no properties.

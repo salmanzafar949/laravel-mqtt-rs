@@ -10,8 +10,13 @@ All notable changes to `laravel-mqtt-rs` are documented here. This project follo
   connection added in code (`5` stays the default). Publishing, queued publishing, subscribing,
   `mqtt:subscribe`, notifications, Last Will, persistent sessions, TLS and the fake all work over
   it. MQTT 5 message properties aren't available: a publish or notification that sets one on an
-  MQTT 3.1.1 connection fails with an error instead of losing it. The real-broker tests run over
-  both protocols.
+  MQTT 3.1.1 connection fails with an error instead of losing it (`MqttNotification::json` just
+  leaves its content type out). The real-broker tests run over both protocols.
+- `MQTT_MAX_INFLIGHT` (`max_inflight`, default 20): how many QoS 1 and 2 publishes an MQTT 3.1.1
+  connection has awaiting acknowledgement at once. An MQTT 3.1.1 broker can't announce its limit,
+  and Mosquitto drops what's over it (20 by default) while still acknowledging it.
+- When the first connection to a broker is closed straight after the MQTT 5 CONNECT, the error
+  suggests `MQTT_PROTOCOL=3.1.1`.
 
 ## [0.5.0] - 2026-12-21
 

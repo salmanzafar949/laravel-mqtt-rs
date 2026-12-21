@@ -396,7 +396,62 @@ pub(crate) enum WireError {
 
 impl WireError {
     /// The error worded for the application, the same way whichever timeout fired first.
-    pub(crate) fn describe(&self, broker: &str, config: &ConnectionConfig) -> Error {
+    /// `connected`: whether the broker ever accepted this connection.
+    pub(crate) fn describe(
+        &self,
+        broker: &str,
+        config: &ConnectionConfig,
+        connected: bool,
+    ) -> Error {
+        let error = self.describe_error(broker, config);
+
+        // A broker that only speaks MQTT 3.1.1 refuses an MQTT 5 CONNECT, or just hangs up.
+        let wrong_protocol = match self {
+            Self::V5(error) => matches!(
+                **error,
+                rumqttc::v5::ConnectionError::ConnectionRefused(
+                    v5_packets::ConnectReturnCode::UnsupportedProtocolVersion
+                )
+            ),
+            Self::V311(_) => false,
+        };
+
+        if !connected && config.protocol == Protocol::V5 && (wrong_protocol || self.hung_up()) {
+            return Error::msg(format!(
+                "{error} (if the broker only speaks MQTT 3.1.1, set MQTT_PROTOCOL=3.1.1)"
+            ));
+        }
+
+        error
+    }
+
+    /// The broker closed or reset the connection (as opposed to refusing it, or not being there).
+    fn hung_up(&self) -> bool {
+        use std::io::ErrorKind::{BrokenPipe, ConnectionReset, UnexpectedEof};
+
+        let io = |error: &std::io::Error| {
+            matches!(error.kind(), ConnectionReset | UnexpectedEof | BrokenPipe)
+        };
+
+        match self {
+            Self::V5(error) => match error.as_ref() {
+                rumqttc::v5::ConnectionError::MqttState(
+                    rumqttc::v5::StateError::ConnectionAborted,
+                ) => true,
+                rumqttc::v5::ConnectionError::Io(error)
+                | rumqttc::v5::ConnectionError::MqttState(
+                    rumqttc::v5::StateError::Io(error)
+                    | rumqttc::v5::StateError::Deserialization(rumqttc::v5::mqttbytes::Error::Io(
+                        error,
+                    )),
+                ) => io(error),
+                _ => false,
+            },
+            Self::V311(_) => false,
+        }
+    }
+
+    fn describe_error(&self, broker: &str, config: &ConnectionConfig) -> Error {
         use rumqttc::v5::{ConnectionError as V5Error, StateError as V5State};
         use rumqttc::{ConnectionError as V311Error, StateError as V311State};
 

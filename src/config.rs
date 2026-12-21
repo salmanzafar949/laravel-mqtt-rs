@@ -102,10 +102,12 @@ impl FromStr for Protocol {
     type Err = String;
 
     fn from_str(value: &str) -> std::result::Result<Self, String> {
-        match value.trim().to_ascii_lowercase().trim_start_matches('v') {
+        let lower = value.trim().to_ascii_lowercase();
+
+        match lower.strip_prefix('v').unwrap_or(&lower) {
             "5" | "5.0" => Ok(Self::V5),
             "3.1.1" | "311" => Ok(Self::V311),
-            other => Err(format!("expected 5 or 3.1.1, got `{other}`")),
+            _ => Err(format!("expected 5 or 3.1.1, got `{}`", value.trim())),
         }
     }
 }
@@ -264,6 +266,12 @@ pub struct ConnectionConfig {
     pub host: String,
     /// The protocol version (`MQTT_PROTOCOL`: `5`, the default, or `3.1.1`).
     pub protocol: Protocol,
+    /// Over MQTT 3.1.1, how many QoS 1 and 2 publishes may await their acknowledgement at once
+    /// (`MQTT_MAX_INFLIGHT`, default 20). Keep it at or below the broker's limit (Mosquitto's
+    /// `max_inflight_messages`, 20 by default): an MQTT 3.1.1 broker can't announce it, and
+    /// drops what's over it while still acknowledging it. MQTT 5 brokers announce their limit,
+    /// so it isn't used there.
+    pub max_inflight: u16,
     /// Port (`MQTT_PORT`, default 1883, or 8883 with TLS).
     pub port: u16,
     /// Client id for subscribers (`MQTT_CLIENT_ID`). Publishes always use a random one.
@@ -302,6 +310,7 @@ impl ConnectionConfig {
         Self {
             host: host.into(),
             protocol: Protocol::V5,
+            max_inflight: 20,
             port: 1883,
             client_id: None,
             username: None,
@@ -350,6 +359,9 @@ impl ConnectionConfig {
 
         Self {
             protocol: env.get("MQTT_PROTOCOL").unwrap_or_default(),
+            max_inflight: env
+                .get("MQTT_MAX_INFLIGHT")
+                .unwrap_or(defaults.max_inflight),
             port: env
                 .get("MQTT_PORT")
                 .unwrap_or(if tls { 8883 } else { 1883 }),
@@ -380,6 +392,12 @@ impl ConnectionConfig {
 
         if self.port == 0 {
             return Err(Error::msg("the port (`port`, MQTT_PORT) can't be 0"));
+        }
+
+        if self.max_inflight == 0 {
+            return Err(Error::msg(
+                "the in-flight limit (`max_inflight`, MQTT_MAX_INFLIGHT) must be at least 1",
+            ));
         }
 
         if self.timeout.is_zero() {

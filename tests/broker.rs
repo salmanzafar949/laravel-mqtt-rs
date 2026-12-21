@@ -1495,7 +1495,10 @@ async fn mqtt_5_properties_are_refused_on_an_mqtt_3_1_1_connection() {
         .unwrap_err()
         .to_string();
     assert!(error.contains("MQTT 3.1.1"), "{error}");
-    assert!(error.contains("a content type"), "{error}");
+    assert!(
+        error.contains("user properties and a content type, which need MQTT 5"),
+        "{error}"
+    );
 
     let error = mqtt
         .publish("a/b", "x")
@@ -1505,4 +1508,44 @@ async fn mqtt_5_properties_are_refused_on_an_mqtt_3_1_1_connection() {
         .unwrap_err()
         .to_string();
     assert!(error.contains("a message expiry"), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn many_concurrent_qos_2_publishes_are_all_delivered() {
+    require_broker!();
+    // More than a stock Mosquitto accepts in flight from one client (20): over MQTT 3.1.1 the
+    // broker can't say so, and drops the excess while acknowledging it.
+    let topic = unique("qos2-burst");
+    let mut subscription = mqtt(plain())
+        .subscribe([format!("{topic}/#")])
+        .qos(QoS::ExactlyOnce)
+        .await
+        .unwrap();
+    let publisher = mqtt(plain());
+
+    let publishes: Vec<_> = (0..500)
+        .map(|i| {
+            let publisher = publisher.clone();
+            let topic = topic.clone();
+            tokio::spawn(async move {
+                publisher
+                    .publish(format!("{topic}/{i}"), format!("{i}"))
+                    .qos(QoS::ExactlyOnce)
+                    .await
+            })
+        })
+        .collect();
+    for publish in publishes {
+        publish.await.unwrap().unwrap();
+    }
+
+    let mut seen = std::collections::BTreeSet::new();
+    while seen.len() < 500 {
+        let message = tokio::time::timeout(Duration::from_secs(3), subscription.recv())
+            .await
+            .unwrap_or_else(|_| panic!("only {} of 500 arrived", seen.len()))
+            .unwrap();
+        seen.insert(message.text().unwrap().to_owned());
+    }
+    subscription.disconnect().await;
 }

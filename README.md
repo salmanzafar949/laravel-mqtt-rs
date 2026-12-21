@@ -6,7 +6,7 @@
 [![CI](https://github.com/salmanzafar949/laravel-mqtt-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/salmanzafar949/laravel-mqtt-rs/actions/workflows/ci.yml)
 [![MSRV](https://img.shields.io/crates/msrv/laravel-mqtt-rs.svg)](https://github.com/salmanzafar949/laravel-mqtt-rs/blob/main/Cargo.toml)
 [![Laravel for Rust](https://img.shields.io/badge/Laravel%20for%20Rust-0.4-f9322c.svg)](https://laravel.com/rust)
-[![MQTT 5](https://img.shields.io/badge/MQTT-5-660066.svg)](https://mqtt.org)
+[![MQTT 5 and 3.1.1](https://img.shields.io/badge/MQTT-5%20%7C%203.1.1-660066.svg)](https://mqtt.org)
 [![License: MIT](https://img.shields.io/crates/l/laravel-mqtt-rs.svg)](LICENSE)
 
 MQTT 5 (and 3.1.1) for [Laravel for Rust](https://laravel.com/rust): publish and subscribe,
@@ -130,9 +130,9 @@ mqtt.publish("orders/created", payload).qos(QoS::AtLeastOnce).queue().await?;
 
 A queue worker (`laravel queue:work`) runs it as a `PublishMqttMessage` job. A publish that fails
 because the broker is unreachable or slow is retried: up to 5 attempts in all, waiting 5 seconds,
-30 seconds, then 2 minutes between them, before the job is recorded as failed. One the broker
-rejects (a reason code such as `NotAuthorized`), or that's larger than the broker accepts, fails
-at once, since sending it again wouldn't help. Binary payloads are supported.
+30 seconds, then 2 minutes between them, before the job is recorded as failed. Over MQTT 5, one the
+broker rejects (a reason code such as `NotAuthorized`), or that's larger than the broker accepts,
+fails at once, since sending it again wouldn't help. Binary payloads are supported.
 
 The topic, the QoS and the connection name are checked when you call `.queue()`; the broker's
 size limit is only known to the worker. A message expiry counts from when the message was queued:
@@ -211,9 +211,10 @@ broker: a persistent session gets them again.
 that's a few thousand a second. If messages arrive faster than that, the broker queues them for
 the subscriber and drops what doesn't fit (Mosquitto's `max_queued_messages`, 1000 by default).
 Raise that limit, keep listeners fast (queue the slow work), or spread the load across several
-subscribers with a shared subscription. The subscriber itself holds at most 64 unacknowledged
-QoS 1 and 2 messages (it tells the broker so), and up to 10,000 QoS 0 messages or 64 MB of their
-payloads; QoS 0 messages beyond that are dropped, with a warning.
+subscribers with a shared subscription. Over MQTT 5 the subscriber holds at most 64 unacknowledged
+QoS 1 and 2 messages (it tells the broker so; over MQTT 3.1.1 the broker's own limit applies). It
+holds up to 10,000 QoS 0 messages or 64 MB of their payloads; QoS 0 messages beyond that are
+dropped, with a warning.
 
 ### From code
 
@@ -286,7 +287,8 @@ topic, `.retain(..)`, `.on(..)` for a named connection, MQTT 5 `.content_type(..
 `.user_property(..)` and `.expires_in(..)`, and `MqttNotification::json(&value)?` for a JSON
 payload (which also sets the content type to `application/json`). Unset options use the
 connection's defaults. An invalid topic, QoS or connection name fails when the notification is
-built, not later on a queue worker. A queued notification needs a running queue worker (and, as
+built, not later on a queue worker, and so do MQTT 5 properties on an
+[MQTT 3.1.1](#mqtt-311) connection (where `json` leaves its content type out). A queued notification needs a running queue worker (and, as
 for any queued notification, `APP_KEY` set); if its publish fails, the queue retries it.
 
 In tests, `app.swap(Mqtt::fake())` records what notifications publish, and the framework's
@@ -299,6 +301,7 @@ In tests, `app.swap(Mqtt::fake())` records what notifications publish, and the f
 | `MQTT_HOST` | `127.0.0.1` | |
 | `MQTT_PORT` | `1883`, or `8883` with TLS | |
 | `MQTT_PROTOCOL` | `5` | `5` or `3.1.1` ([MQTT 3.1.1](#mqtt-311)) |
+| `MQTT_MAX_INFLIGHT` | `20` | MQTT 3.1.1: publishes awaiting acknowledgement at once; at most the broker's limit |
 | `MQTT_USERNAME`, `MQTT_PASSWORD` | | |
 | `MQTT_CLIENT_ID` | random | For subscribers; publishes always use a random id |
 | `MQTT_TIMEOUT` | `10` | Seconds to wait for the broker, e.g. `0.5`. Must be more than 0 |
@@ -377,23 +380,32 @@ For a broker or device that doesn't speak MQTT 5, set the connection's protocol:
 
 ```ini
 MQTT_PROTOCOL=3.1.1
+# Keep at or below the broker's in-flight limit (Mosquitto: max_inflight_messages, 20).
+MQTT_MAX_INFLIGHT=20
 ```
 
-Or, for a connection added in code, `connection.protocol = Protocol::V311`. Everything else works
-the same way: publishing, queued publishing, subscribing, `mqtt:subscribe`, notifications, Last
-Will, persistent sessions, TLS and the fake. MQTT 3.1.1 clients and MQTT 5 clients on the same
-broker exchange messages as usual. What MQTT 3.1.1 can't do:
+Or, for a connection added in code, `connection.protocol = Protocol::V311`. Publishing, queued
+publishing, subscribing, `mqtt:subscribe`, notifications, Last Will, persistent sessions, TLS and
+the fake all work over it, and MQTT 3.1.1 and MQTT 5 clients on the same broker exchange
+messages as usual. What MQTT 3.1.1 can't do:
 
 - **Message properties.** User properties, a content type, a response topic, correlation data and
   a message expiry need MQTT 5. A publish or notification that sets any of them on an MQTT 3.1.1
-  connection fails with an error, instead of quietly losing them. Received messages have none.
+  connection fails with an error, instead of quietly losing them. The one exception is the
+  content type `MqttNotification::json` sets on its own, which is left out. Received messages
+  have no properties.
 - **Reason codes.** A broker can't refuse a publish in MQTT 3.1.1, so a QoS 1 or 2 publish that
-  returns `Ok` means the broker received it, not that it accepted it: Mosquitto, for one,
-  acknowledges a publish its ACL denies and then drops it. A refused subscription is reported
-  without a reason (`Failure`).
-- **Limits.** The broker doesn't announce a maximum packet size or how many messages it accepts
-  at once, so an oversized message isn't refused before it's sent (the broker drops the
-  connection instead), and `MQTT_SESSION_EXPIRY` doesn't apply: the broker decides how long a
+  returns `Ok` means the broker received it, not that it accepted it. Mosquitto, for one,
+  acknowledges a publish its ACL denies, or one over its in-flight limit, and then drops it. So
+  the publisher keeps at most `MQTT_MAX_INFLIGHT` publishes (default 20) awaiting their
+  acknowledgement; set it to your broker's limit. A refused subscription is reported without a
+  reason (`Failure`).
+- **Limits the broker announces.** An MQTT 3.1.1 broker can't announce a maximum packet size, so
+  an oversized message isn't refused up front: the broker drops the connection, which fails (or,
+  at QoS 0, loses) the other publishes in flight on it too, and a queued one is retried. Nor can
+  the subscriber tell the broker how many messages to send ahead: the broker's own in-flight
+  limit is what keeps a slow subscriber's memory in check (Mosquitto's default of 20 does), so
+  don't turn it off. And `MQTT_SESSION_EXPIRY` doesn't apply: the broker decides how long a
   persistent session lasts.
 
 ### Limitations

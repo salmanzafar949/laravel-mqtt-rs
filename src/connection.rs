@@ -337,7 +337,11 @@ impl Driver {
 
                     // The first connection fails the subscribe instead of retrying.
                     if let Some(ready) = ready.take() {
-                        let _ = ready.send(Err(error.describe(&self.host, &self.config)));
+                        let _ = ready.send(Err(error.describe(
+                            &self.host,
+                            &self.config,
+                            self.shared.connected.load(Ordering::SeqCst),
+                        )));
                         return;
                     }
 

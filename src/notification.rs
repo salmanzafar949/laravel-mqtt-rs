@@ -68,12 +68,12 @@ impl MqttNotification {
     }
 
     /// A message whose payload is `value` encoded as JSON, with content type
-    /// `application/json`.
+    /// `application/json` (left out on an MQTT 3.1.1 connection, which can't carry it).
     pub fn json<T: Serialize + ?Sized>(value: &T) -> Result<Self> {
         let payload = serde_json::to_vec(value)
             .map_err(|error| Error::msg(format!("couldn't encode the MQTT payload: {error}")))?;
 
-        Ok(Self::new(payload).content_type("application/json"))
+        Ok(Self::new(payload).content_type(JSON))
     }
 
     /// Publish to `topic` instead of the notifiable's route.
@@ -124,10 +124,23 @@ impl MqttNotification {
     }
 }
 
+/// The content type `MqttNotification::json` sets.
+const JSON: &str = "application/json";
+
+/// Whether the named connection (or the default one) speaks MQTT 3.1.1.
+fn is_mqtt311(connection: Option<&str>) -> bool {
+    crate::mqtt::app_config().is_some_and(|config| {
+        config
+            .connection(connection)
+            .is_ok_and(|(_, connection)| connection.protocol == crate::Protocol::V311)
+    })
+}
+
 #[notification::channel(name = "mqtt")]
 impl MqttChannel {
     async fn send(topic: String, message: MqttNotification) -> Result<()> {
         let mqtt = resolve::<Mqtt>().await?;
+        let mqtt311 = is_mqtt311(message.connection.as_deref());
         let topic = message.topic.clone().unwrap_or(topic);
         let mut publish = mqtt.publish(topic, message.payload);
 
@@ -143,7 +156,9 @@ impl MqttChannel {
             publish = publish.on(connection);
         }
 
-        if let Some(content_type) = message.content_type {
+        if let Some(content_type) = message.content_type
+            && !(mqtt311 && content_type == JSON)
+        {
             publish = publish.content_type(content_type);
         }
 
@@ -172,14 +187,25 @@ impl MqttChannel {
         if let Some(config) = crate::mqtt::app_config() {
             let (name, connection) = config.connection(message.connection.as_deref())?;
 
-            let mqtt5 = !message.user_properties.is_empty()
-                || message.content_type.is_some()
-                || message.expiry_seconds.is_some();
+            if connection.protocol == crate::Protocol::V311 {
+                let used = [
+                    (!message.user_properties.is_empty(), "user properties"),
+                    // `json` sets it on its own; MQTT 3.1.1 just goes without.
+                    (
+                        message
+                            .content_type
+                            .as_deref()
+                            .is_some_and(|content_type| content_type != JSON),
+                        "a content type",
+                    ),
+                    (message.expiry_seconds.is_some(), "a message expiry"),
+                ];
 
-            if mqtt5 && connection.protocol == crate::Protocol::V311 {
-                return Err(laravel::Error::msg(format!(
-                    "the MQTT notification has MQTT 5 properties (a content type, user properties or an expiry), but the `{name}` connection uses MQTT 3.1.1 (MQTT_PROTOCOL)"
-                )));
+                if let Some(problem) = crate::message::mqtt5_only(&used, name) {
+                    return Err(laravel::Error::msg(format!(
+                        "the MQTT notification has {problem}"
+                    )));
+                }
             }
         }
 

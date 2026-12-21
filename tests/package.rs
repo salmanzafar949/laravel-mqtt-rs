@@ -532,5 +532,20 @@ async fn the_protocol_comes_from_the_environment() {
         );
     }
 
-    assert!("4".parse::<Protocol>().is_err());
+    for invalid in ["4", "v", "vv5", "3.1"] {
+        let error = invalid.parse::<Protocol>().unwrap_err();
+        assert!(error.contains(invalid), "{invalid}: {error}");
+    }
+}
+
+#[laravel::test]
+async fn a_zero_in_flight_limit_stops_the_boot() {
+    let error = configure()
+        .with_envs([("MQTT_MAX_INFLIGHT", "0")])
+        .create()
+        .boot()
+        .await
+        .expect_err("boot should fail");
+
+    assert!(error.to_string().contains("MQTT_MAX_INFLIGHT"), "{error}");
 }

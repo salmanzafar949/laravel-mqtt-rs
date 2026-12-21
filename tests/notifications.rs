@@ -265,3 +265,47 @@ async fn a_notification_reaches_a_real_broker(app: Application) -> laravel::Resu
 
     Ok(())
 }
+
+fn create_mqtt311() -> Application {
+    configure().with_envs([("MQTT_PROTOCOL", "3.1.1")]).create()
+}
+
+#[laravel::test(app = create_mqtt311)]
+async fn json_notifications_work_over_mqtt_3_1_1(app: Application) -> laravel::Result<()> {
+    let mqtt = app.swap(Mqtt::fake());
+
+    notification::to(&Device {
+        id: 31,
+        online: true,
+    })
+    .send(Reading { celsius: 20.5 })
+    .await?;
+
+    // MQTT 3.1.1 can't carry the content type `json` sets, so it's left out.
+    mqtt.assert_published_where("telemetry/31/temperature", |message| {
+        message.content_type.is_none() && message.text().ok() == Some(r#"{"celsius":20.5}"#)
+    });
+
+    Ok(())
+}
+
+#[laravel::test(app = create_mqtt311)]
+async fn mqtt_5_properties_on_an_mqtt_3_1_1_notification_are_refused(app: Application) {
+    let mqtt = app.swap(Mqtt::fake());
+
+    // `Alert` sets a user property.
+    let error = notification::to(&Device {
+        id: 32,
+        online: true,
+    })
+    .send(Alert { text: "x".into() })
+    .await
+    .expect_err("MQTT 3.1.1 can't carry user properties")
+    .to_string();
+
+    assert!(
+        error.contains("user properties, which need MQTT 5"),
+        "{error}"
+    );
+    mqtt.assert_nothing_published();
+}
