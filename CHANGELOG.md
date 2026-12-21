@@ -3,6 +3,53 @@
 All notable changes to `laravel-mqtt-rs` are documented here. This project follows
 [Semantic Versioning](https://semver.org/); before 1.0, minor versions may break the API.
 
+## [0.5.0] - 2026-12-21
+
+Fixes from two more independent QA passes: an in-depth one on subscribing, and an end-user one
+on the published 0.4.2. 0.5.0 rather than 0.4.3 because some configurations that were accepted
+now stop the boot, and some error messages are worded differently.
+
+### Fixed
+- **A persistent QoS 2 subscriber couldn't reconnect after any stop** (a clean disconnect,
+  SIGTERM or a crash): the broker resent a pending PUBREL, rumqttc rejected it as unsolicited,
+  and every later attempt failed. Pending releases are now completed.
+- **A subscriber whose listener took longer than 1.5 × the keep-alive lost its connection**
+  (and the broker sent its Last Will and redelivered the message, again and again). The
+  connection is now kept alive in the background while messages are handled.
+- **A clean disconnect under load wasn't clean**: the socket was closed with data still unread,
+  so the broker dropped the last acknowledgements and the DISCONNECT, sent the Last Will, and
+  redelivered messages that had been handled. The subscriber now waits for the broker to close.
+- **A rejected re-subscription after a reconnect was silent**, leaving the subscriber waiting
+  forever. `recv` now returns the error, and `mqtt:subscribe` exits.
+- Acknowledgements are sent as soon as a message is handled (they could wait behind buffered
+  messages), and messages buffered from a dropped connection are no longer handed out again
+  ahead of the broker's redelivery.
+- The reconnect backoff starts again from 1 second once a connection has stayed up, and is no
+  longer skipped when `recv` is cancelled.
+- The "same client id" warning no longer fires for other kinds of disconnects.
+- SIGINT or SIGTERM while `mqtt:subscribe` is still connecting stops it at once.
+- A subscription larger than the broker's maximum packet size, a SUBACK that answers only some
+  of the filters, and topics or filters with control characters are reported clearly instead of
+  dropping the connection. Long filters are shortened in error messages.
+- A `ConnectionConfig` made in code is checked when it's used, like the configured ones: a
+  persistent session without a client id no longer silently uses a clean session.
+- A queued publish the broker rejects, or that's larger than it accepts, fails at once instead
+  of being retried 5 times.
+- A notification for an unknown connection fails when it's sent or queued, not on the worker.
+
+### Changed
+- Port 0, an empty host and a keep-alive over 65,535 seconds stop the boot. Validation errors
+  name both the `ConnectionConfig` field and the environment variable.
+- Subscribers tell the broker to send at most 64 unacknowledged messages at once, and hold up to
+  10,000 QoS 0 messages for a slow handler (more are dropped, with a warning).
+- `mqtt:subscribe` prints binary payloads as their size. Reconnects are logged at `info`.
+- Fake assertions show the expected payload, and the subscriptions made.
+- Error messages for connections are worded consistently.
+- The docs.rs front page has a quick start, and `PublishMqttMessage`'s fields are documented.
+- README: the import name, what's missing without the provider, the `mqtt:subscribe` options,
+  response topic and correlation data, queue workers and `APP_KEY`, connections in code,
+  logging, persistent sessions keeping their old subscriptions, and at-least-once delivery.
+
 ## [0.4.2] - 2026-12-21
 
 More fixes to the shared publishing connection, from a second QA pass on 0.4.1. Upgrade from

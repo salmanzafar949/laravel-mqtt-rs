@@ -1,5 +1,6 @@
 //! `mqtt:publish` and `mqtt:subscribe`.
 
+use std::future::IntoFuture;
 use std::time::Duration;
 
 use laravel::console::{Console, Shutdown, command};
@@ -147,7 +148,13 @@ pub async fn subscribe(
 
     let shutdown = console.trap_shutdown()?;
 
-    let mut subscription = match pending.await {
+    let subscribed = tokio::select! {
+        subscribed = pending.into_future() => subscribed,
+        // Stopped while still connecting.
+        () = shutdown.wait() => return Ok(0),
+    };
+
+    let mut subscription = match subscribed {
         Ok(subscription) => subscription,
         Err(error) => {
             console.error(format!("Failed to subscribe: {error}"));

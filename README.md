@@ -181,7 +181,9 @@ with an error, so your process manager can restart it; once connected, it reconn
 
 **Delivery guarantees.** A QoS 1 or 2 message is acknowledged to the broker only after its event
 has been dispatched, so if the process dies while handling it, a persistent session gets it
-again.
+again. Delivery is at least once: after a crash or a dropped connection, a message can arrive
+twice, so make listeners for QoS 1 and 2 safe to repeat. The connection is kept alive in the
+background while a listener runs, however long it takes.
 
 If dispatching fails (a listener returns an error, or the queue is down), the message is logged
 with its topic and skipped. The framework also skips the listeners after the one that failed. So
@@ -190,14 +192,17 @@ log bad input in a listener rather than returning an error. To ride out short qu
 skipped. Each retry runs *every* listener again, so only use it with listeners that are safe to
 repeat. If the subscriber is stopped during a retry, the message stays unacknowledged.
 
-On SIGINT or SIGTERM the subscriber finishes the current message and disconnects cleanly, so the
-Last Will isn't sent.
+On SIGINT or SIGTERM the subscriber finishes the current message, acknowledges it and disconnects
+cleanly, so the Last Will isn't sent. Messages it received but hadn't started are left to the
+broker: a persistent session gets them again.
 
 **Throughput.** One `mqtt:subscribe` process handles messages one at a time; with fast listeners
 that's a few thousand a second. If messages arrive faster than that, the broker queues them for
 the subscriber and drops what doesn't fit (Mosquitto's `max_queued_messages`, 1000 by default).
 Raise that limit, keep listeners fast (queue the slow work), or spread the load across several
-subscribers with a shared subscription.
+subscribers with a shared subscription. The subscriber itself holds at most 64 unacknowledged
+QoS 1 and 2 messages (it tells the broker so), and up to 10,000 QoS 0 messages; QoS 0 messages
+beyond that are dropped, with a warning.
 
 ### From code
 
@@ -215,10 +220,12 @@ for _ in 0..10 {
 subscription.disconnect().await;
 ```
 
-`recv` reconnects on its own when the connection drops, with backoff up to 30 seconds, and
-subscribes again when the broker didn't keep the session. Each message is acknowledged when you
-call `recv` for the next one (or `disconnect`), so a message you were still handling when the
-process died is delivered again to a persistent session.
+The connection is looked after in the background: it stays alive while you handle a message,
+reconnects on its own when it drops (with backoff from 1 up to 30 seconds), and subscribes again
+when the broker didn't keep the session. If the broker refuses that new subscription, `recv`
+returns the error. Each message is acknowledged when you call `recv` for the next one (or
+`disconnect`), so a message you were still handling when the process died is delivered again to
+a persistent session.
 
 ## Notifications
 
@@ -306,7 +313,12 @@ MQTT_CLEAN_SESSION=false
 
 Each subscriber process needs its own client id: the broker disconnects a client when another one
 connects with the same id. To spread messages across several workers, use a shared subscription
-(`$share/<group>/<filter>`) instead.
+(`$share/<group>/<filter>`) instead. (With Mosquitto, a shared subscription keeps sending an
+offline persistent member its share, held until it comes back.)
+
+A persistent session remembers its subscriptions: if you change the filters, the old ones still
+deliver until the session expires (`MQTT_SESSION_EXPIRY`). Use a new client id when you change
+what a persistent subscriber listens to.
 
 > **Mosquitto:** with `per_listener_settings true` (even with a single anonymous listener),
 > Mosquitto 2.0.18 resumes the session but doesn't queue messages for the offline client, so

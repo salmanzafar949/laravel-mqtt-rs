@@ -1177,3 +1177,236 @@ async fn a_flood_of_rejected_qos_2_publishes_does_not_fail_good_ones() {
         }
     }
 }
+
+fn persistent(name: &str) -> ConnectionConfig {
+    let mut config = plain();
+    config.client_id = Some(format!("lmq-{name}-{}", std::process::id()));
+    config.clean_session = false;
+    config
+}
+
+#[tokio::test]
+async fn a_persistent_qos_2_session_resumes_after_a_disconnect() {
+    require_broker!();
+    let topic = unique("qos2-session");
+    let subscriber = mqtt(persistent("qos2"));
+    let publisher = mqtt(plain());
+
+    for round in 0..3 {
+        let mut subscription = subscriber
+            .subscribe([topic.clone()])
+            .qos(QoS::ExactlyOnce)
+            .await
+            .unwrap_or_else(|error| panic!("round {round}: {error}"));
+        publisher
+            .publish(&topic, format!("m{round}"))
+            .qos(QoS::ExactlyOnce)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            recv(&mut subscription).await.text().unwrap(),
+            format!("m{round}")
+        );
+        // Disconnecting right after the acknowledgement leaves the broker's PUBREL pending
+        // for the next session.
+        subscription.disconnect().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn disconnecting_under_load_is_clean() {
+    require_broker!();
+    let topic = unique("busy");
+    let will_topic = unique("busy-will");
+    let mut wills = mqtt(plain())
+        .subscribe([will_topic.clone()])
+        .qos(QoS::AtLeastOnce)
+        .await
+        .unwrap();
+
+    let mut config = persistent("busy");
+    let mut will = LastWill::new(&will_topic, "offline");
+    will.qos = QoS::AtLeastOnce;
+    config.last_will = Some(will);
+    let subscriber = mqtt(config);
+    subscriber
+        .subscribe([topic.clone()])
+        .qos(QoS::AtLeastOnce)
+        .await
+        .unwrap()
+        .disconnect()
+        .await;
+
+    // Queued while the subscriber is away, so the broker sends them all as it comes back.
+    let publisher = mqtt(plain());
+    for i in 0..100 {
+        publisher
+            .publish(&topic, format!("{i}"))
+            .qos(QoS::AtLeastOnce)
+            .await
+            .unwrap();
+    }
+
+    for round in 0..5 {
+        let mut subscription = subscriber
+            .subscribe([topic.clone()])
+            .qos(QoS::AtLeastOnce)
+            .await
+            .unwrap();
+        let mut handled = Vec::new();
+        for _ in 0..10 {
+            handled.push(recv(&mut subscription).await.text().unwrap().to_owned());
+        }
+        subscription.disconnect().await;
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), wills.recv())
+                .await
+                .is_err(),
+            "round {round}: a clean disconnect must not send the Last Will"
+        );
+
+        // The handled messages were acknowledged: the session doesn't deliver them again.
+        let mut again = subscriber
+            .subscribe([topic.clone()])
+            .qos(QoS::AtLeastOnce)
+            .await
+            .unwrap();
+        let next = recv(&mut again).await.text().unwrap().to_owned();
+        assert!(
+            !handled.contains(&next),
+            "round {round}: {next} was handled, then delivered again"
+        );
+        again.disconnect().await;
+    }
+    wills.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_handler_keeps_the_connection() {
+    require_broker!();
+    let topic = unique("slow");
+    let will_topic = unique("slow-will");
+    let mut wills = mqtt(plain())
+        .subscribe([will_topic.clone()])
+        .qos(QoS::AtLeastOnce)
+        .await
+        .unwrap();
+
+    let mut config = persistent("slow");
+    config.keep_alive = Duration::from_secs(5);
+    config.last_will = Some(LastWill::new(&will_topic, "offline"));
+    let mut subscription = mqtt(config)
+        .subscribe([topic.clone()])
+        .qos(QoS::AtLeastOnce)
+        .await
+        .unwrap();
+    let publisher = mqtt(plain());
+
+    publisher
+        .publish(&topic, "first")
+        .qos(QoS::AtLeastOnce)
+        .await
+        .unwrap();
+    assert_eq!(recv(&mut subscription).await.text().unwrap(), "first");
+
+    // Well past what the broker allows a silent client (1.5 × keep-alive).
+    tokio::time::sleep(Duration::from_secs(14)).await;
+
+    publisher
+        .publish(&topic, "second")
+        .qos(QoS::AtLeastOnce)
+        .await
+        .unwrap();
+    assert_eq!(recv(&mut subscription).await.text().unwrap(), "second");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), wills.recv())
+            .await
+            .is_err(),
+        "the connection must have stayed up"
+    );
+    subscription.disconnect().await;
+    wills.disconnect().await;
+}
+
+#[tokio::test]
+async fn a_persistent_session_without_a_client_id_is_refused() {
+    let mut config = ConnectionConfig::new("127.0.0.1");
+    config.clean_session = false;
+
+    let Err(error) = mqtt(config).subscribe(["a/b"]).await else {
+        panic!("the subscribe should fail");
+    };
+    assert!(error.to_string().contains("client id"), "{error}");
+}
+
+/// A broker that accepts every connection; the first SUBSCRIBE succeeds, and the connection is
+/// dropped right after it, then every later SUBSCRIBE is refused with NotAuthorized (0x87).
+async fn refusing_broker() -> ConnectionConfig {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let mut connections = 0;
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            connections += 1;
+            let first = connections == 1;
+            tokio::spawn(async move {
+                let mut buffer = vec![0u8; 4096];
+                // CONNECT, then CONNACK (MQTT 5, no session).
+                if socket.read(&mut buffer).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                socket
+                    .write_all(&[0x20, 0x03, 0x00, 0x00, 0x00])
+                    .await
+                    .unwrap();
+
+                loop {
+                    let Ok(read) = socket.read(&mut buffer).await else {
+                        return;
+                    };
+                    if read == 0 {
+                        return;
+                    }
+                    // SUBSCRIBE: 0x82, a one-byte remaining length here, then the packet id.
+                    if buffer[0] == 0x82 && read >= 4 {
+                        let code = if first { 0x01 } else { 0x87 };
+                        socket
+                            .write_all(&[0x90, 0x04, buffer[2], buffer[3], 0x00, code])
+                            .await
+                            .unwrap();
+                        if first {
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let mut config = ConnectionConfig::new("127.0.0.1");
+    config.port = port;
+    config.timeout = Duration::from_secs(2);
+    config
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rejected_resubscription_is_reported() {
+    require_broker!();
+    let mut subscription = mqtt(refusing_broker().await)
+        .subscribe(["a/b"])
+        .qos(QoS::AtLeastOnce)
+        .await
+        .unwrap();
+
+    let error = tokio::time::timeout(Duration::from_secs(5), subscription.recv())
+        .await
+        .expect("recv should fail, not wait forever")
+        .expect_err("the resubscription was rejected");
+    assert!(error.to_string().contains("NotAuthorized"), "{error}");
+}

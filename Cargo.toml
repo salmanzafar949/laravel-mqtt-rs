@@ -1,6 +1,6 @@
 [package]
 name = "laravel-mqtt-rs"
-version = "0.4.2"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.99"
 description = "MQTT 5 for Laravel for Rust: publish, subscribe, events, queued publishing, Last Will and mutual TLS."

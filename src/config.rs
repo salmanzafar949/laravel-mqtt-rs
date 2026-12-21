@@ -20,6 +20,8 @@ const MAX_PACKET_SIZE: u32 = 268_435_460;
 
 /// Keep-alive intervals below this make rumqttc panic.
 const MIN_KEEP_ALIVE: Duration = Duration::from_secs(5);
+/// Unacknowledged QoS 1 and 2 messages a broker may send a subscriber at once.
+pub(crate) const RECEIVE_MAXIMUM: u16 = 64;
 /// MQTT carries the keep-alive interval in 16 bits.
 const MAX_KEEP_ALIVE: Duration = Duration::from_secs(65_535);
 
@@ -317,7 +319,7 @@ impl ConnectionConfig {
         }
     }
 
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         if self.host.trim().is_empty() {
             return Err(Error::msg("the host (`host`, MQTT_HOST) is empty"));
         }
@@ -394,6 +396,11 @@ impl ConnectionConfig {
         options.set_outgoing_inflight_upper_limit(OUTGOING_INFLIGHT);
         // Subscribers acknowledge a message once the application is done with it.
         options.set_manual_acks(subscriber);
+
+        if subscriber {
+            // Bounds the unacknowledged messages the broker sends ahead of the application.
+            options.set_receive_maximum(Some(RECEIVE_MAXIMUM));
+        }
 
         if let Some(username) = &self.username {
             options.set_credentials(username, self.password.clone().unwrap_or_default());

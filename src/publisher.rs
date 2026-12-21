@@ -215,6 +215,7 @@ struct Link {
 
 impl Link {
     fn open(config: &ConnectionConfig, broker: &str) -> Result<Arc<Self>> {
+        config.validate()?;
         let mut options = config.options(&random_client_id(), false)?;
         options.set_outgoing_inflight_upper_limit(IN_FLIGHT);
 

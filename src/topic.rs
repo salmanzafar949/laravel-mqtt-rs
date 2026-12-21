@@ -15,13 +15,39 @@ pub(crate) fn validate_topic(topic: &str) -> Result<()> {
         return Err(Error::msg("an MQTT topic can be at most 65,535 bytes long"));
     }
 
-    if topic.contains(['+', '#', '\0']) {
+    if topic.contains(['+', '#']) {
         return Err(Error::msg(format!(
-            "the MQTT topic `{topic}` can't contain the wildcards + or # when publishing"
+            "the MQTT topic `{}` can't contain the wildcards + or # when publishing",
+            shorten(topic)
+        )));
+    }
+
+    if let Some(character) = forbidden_character(topic) {
+        return Err(Error::msg(format!(
+            "the MQTT topic `{}` contains U+{:04X}, which brokers reject",
+            shorten(topic),
+            u32::from(character)
         )));
     }
 
     Ok(())
+}
+
+/// A character MQTT forbids (NUL) or brokers reject: control characters and noncharacters.
+fn forbidden_character(text: &str) -> Option<char> {
+    text.chars().find(|&c| {
+        c.is_control()
+            || ('\u{fdd0}'..='\u{fdef}').contains(&c)
+            || (u32::from(c) & 0xfffe) == 0xfffe
+    })
+}
+
+/// `text`, cut to 100 characters for an error message.
+pub(crate) fn shorten(text: &str) -> String {
+    match text.char_indices().nth(100) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_owned(),
+    }
 }
 
 /// Check a topic filter to subscribe to. `+` must fill a whole level and `#` must be the last
@@ -29,7 +55,8 @@ pub(crate) fn validate_topic(topic: &str) -> Result<()> {
 pub(crate) fn validate_filter(filter: &str) -> Result<()> {
     let invalid = |reason: &str| {
         Err(Error::msg(format!(
-            "invalid MQTT topic filter `{filter}`: {reason}"
+            "invalid MQTT topic filter `{}`: {reason}",
+            shorten(filter)
         )))
     };
 
@@ -37,8 +64,15 @@ pub(crate) fn validate_filter(filter: &str) -> Result<()> {
         return invalid("it's empty");
     }
 
-    if filter.len() > MAX_TOPIC_BYTES || filter.contains('\0') {
-        return invalid("it's too long or contains a NUL character");
+    if filter.len() > MAX_TOPIC_BYTES {
+        return invalid("it's longer than 65,535 bytes");
+    }
+
+    if let Some(character) = forbidden_character(filter) {
+        return invalid(&format!(
+            "it contains U+{:04X}, which brokers reject",
+            u32::from(character)
+        ));
     }
 
     let filter = match filter.strip_prefix("$share/") {
@@ -105,11 +139,35 @@ mod tests {
             "$share//a",
             "$share/g",
             "$share/g+/a",
+            "a/\u{1}",
+            "a/\u{7f}",
+            "a/\u{fffe}",
+            "a/\0",
         ] {
             assert!(
                 validate_filter(invalid).is_err(),
                 "`{invalid}` should be invalid"
             );
         }
+    }
+
+    #[test]
+    fn control_characters_and_noncharacters_are_rejected() {
+        for invalid in ["a\0b", "a\u{1}", "a\u{9f}", "a\u{fdd0}", "a\u{1ffff}"] {
+            assert!(
+                validate_topic(invalid).is_err(),
+                "{invalid:?} should be invalid"
+            );
+        }
+        assert!(validate_topic("caf\u{e9}/\u{1f600}").is_ok());
+    }
+
+    #[test]
+    fn long_filters_are_shortened_in_errors() {
+        let error = validate_filter(&format!("{}#/a", "a".repeat(70_000)))
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.len() < 300, "{} bytes", error.len());
     }
 }
