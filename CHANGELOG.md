@@ -3,6 +3,34 @@
 All notable changes to `laravel-mqtt-rs` are documented here. This project follows
 [Semantic Versioning](https://semver.org/); before 1.0, minor versions may break the API.
 
+## [0.4.2] - 2026-12-21
+
+More fixes to the shared publishing connection, from a second QA pass on 0.4.1. Upgrade from
+0.3.0, 0.4.0 or 0.4.1.
+
+### Fixed
+- **A publish could get another message's result** (`Ok` for a rejected message, or an error
+  for a delivered one) once a caller gave up, or timed out, while the send queue was full. A
+  publish is now registered and queued in one step that can't be interrupted.
+- **Rejected QoS 2 publishes could still jam a connection** when as many arrived at once as the
+  broker allows in flight, holding up other publishes until they timed out and leaving the
+  connection open. A connection that can no longer send is now closed at once, and the
+  publishes it hadn't sent are retried on a new one until their timeout.
+- **A dropped connection caused a burst of reconnects** (up to one per waiting publish). They
+  now share one new connection.
+- **A dead connection the network hadn't noticed** failed every QoS 1 and 2 publish until the
+  keepalive caught it (up to 2 minutes). A publish that times out while the broker is silent
+  now retires the connection, and a retired connection that doesn't settle within the timeout
+  is closed, so none linger after the client is dropped.
+- With brokers that acknowledge out of order, a rejected publish could stall the connection for
+  minutes. It's now closed and the publishes it hadn't sent are retried.
+
+### Changed
+- Publishes that hadn't been sent when their connection closed are retried on a new one, until
+  their timeout, instead of failing with "wasn't sent".
+- Clearer errors: a lost connection and a broker DISCONNECT (with its reason) are described as
+  such, and a timed-out publish says whether it may still be delivered.
+
 ## [0.4.1] - 2026-12-21
 
 Fixes to the shared publishing connection added in 0.3.0, found by an independent QA pass.

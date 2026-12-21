@@ -96,16 +96,21 @@ clean session, a random client id and no Last Will). Many publishes can be in fl
 once, and each call waits only for its own acknowledgement, so publishing is fast even over TLS.
 If the broker is down, a publish fails straight away instead of waiting out the timeout.
 
-When the connection drops, or the broker disconnects, every publish waiting on it fails at once,
-and the next publish opens a new connection. Nothing is resent on the new connection, so the
-error says what happened: "wasn't sent" means the message never left, and "may or may not have
-been delivered" means it was sent but not acknowledged. A publish that returns `Ok` was
-acknowledged by the broker (or, at QoS 0, written to the connection).
+When the connection drops, or the broker disconnects, the publishes waiting on it are settled at
+once. One that hadn't been handed to the connection yet is sent again on a new connection (shared
+by all of them), until its timeout runs out. One that had been sent but not acknowledged fails
+with "may or may not have been delivered": it's never resent automatically, since that could
+deliver it twice. A publish that returns `Ok` at QoS 1 or 2 was acknowledged by the broker; at
+QoS 0 it was handed to the connection, with no guarantee it arrives. An error saying "wasn't
+sent" means the message never left.
 
 A publish fails if the broker doesn't acknowledge it within `MQTT_TIMEOUT` seconds, including
-any time spent connecting or waiting behind other publishes. A message larger than the broker
-accepts is refused before it's sent. A publish that timed out may still reach the broker, so a
-retry can deliver it twice; QoS 1 allows duplicates anyway.
+any time spent connecting or waiting behind other publishes. A publish that timed out may still
+reach the broker (the error says whether it may), so a retry can deliver it twice; QoS 1 allows
+duplicates anyway. If the broker has also gone quiet, the connection may be dead without the
+network noticing, so it's retired: new publishes get a new connection, and the old one is closed
+once its publishes are settled, or after another `MQTT_TIMEOUT`. A message larger than the
+broker accepts is refused before it's sent.
 
 ### Queued publishing
 

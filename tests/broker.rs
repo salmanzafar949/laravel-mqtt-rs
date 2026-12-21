@@ -5,6 +5,7 @@
 //! - `MQTT_E2E_TLS_PORT`, `MQTT_E2E_MTLS_PORT`, `MQTT_E2E_CERTS`: TLS brokers and a directory
 //!   with `ca.crt`, `client.crt` and `client.key` (optional).
 
+use std::future::IntoFuture;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -491,41 +492,59 @@ async fn fractional_timeouts_are_exact() {
     );
 }
 
-/// A TCP proxy to the plain broker that counts connections and can cut them all.
+/// A TCP proxy to a broker that counts connections and can cut or freeze them.
 struct Proxy {
     port: u16,
+    target: ConnectionConfig,
     accepted: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    links: std::sync::Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    links: std::sync::Arc<std::sync::Mutex<Vec<ProxyLink>>>,
     _accept: tokio::task::JoinHandle<()>,
+}
+
+struct ProxyLink {
+    task: tokio::task::JoinHandle<()>,
+    frozen: tokio::sync::watch::Sender<bool>,
 }
 
 impl Proxy {
     async fn start() -> Self {
+        Self::to(plain()).await
+    }
+
+    async fn to(target: ConnectionConfig) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let target = plain();
+        let address = format!("{}:{}", target.host, target.port);
         let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let links = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let (count, all) = (accepted.clone(), links.clone());
 
         let accept = tokio::spawn(async move {
             loop {
-                let Ok((mut inbound, _)) = listener.accept().await else {
+                let Ok((inbound, _)) = listener.accept().await else {
                     return;
                 };
                 count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let target = format!("{}:{}", target.host, target.port);
-                let link = tokio::spawn(async move {
-                    if let Ok(mut outbound) = tokio::net::TcpStream::connect(target).await {
-                        let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                let address = address.clone();
+                let (frozen, watch) = tokio::sync::watch::channel(false);
+                let task = tokio::spawn(async move {
+                    let Ok(outbound) = tokio::net::TcpStream::connect(address).await else {
+                        return;
+                    };
+                    let (from_client, to_client) = inbound.into_split();
+                    let (from_broker, to_broker) = outbound.into_split();
+                    tokio::select! {
+                        () = forward(from_client, to_broker, watch.clone()) => {}
+                        () = forward(from_broker, to_client, watch) => {}
                     }
                 });
-                all.lock().unwrap().push(link);
+                all.lock().unwrap().push(ProxyLink { task, frozen });
             }
         });
 
         Self {
             port,
+            target,
             accepted,
             links,
             _accept: accept,
@@ -539,14 +558,54 @@ impl Proxy {
     /// Drop every proxied connection, as a network failure would.
     fn cut(&self) {
         for link in self.links.lock().unwrap().drain(..) {
-            link.abort();
+            link.task.abort();
+        }
+    }
+
+    /// Stop passing data on the current connections, keeping them open (a half-open
+    /// connection); new connections still work.
+    fn freeze(&self) {
+        for link in self.links.lock().unwrap().iter() {
+            let _ = link.frozen.send(true);
+        }
+    }
+
+    /// Pass data on the current connections again.
+    fn thaw(&self) {
+        for link in self.links.lock().unwrap().iter() {
+            let _ = link.frozen.send(false);
         }
     }
 
     fn config(&self) -> ConnectionConfig {
-        let mut config = plain();
+        let mut config = self.target.clone();
+        config.host = "127.0.0.1".into();
         config.port = self.port;
         config
+    }
+}
+
+/// Copy `from` to `to`, holding data back while `frozen`.
+async fn forward(
+    mut from: tokio::net::tcp::OwnedReadHalf,
+    mut to: tokio::net::tcp::OwnedWriteHalf,
+    mut frozen: tokio::sync::watch::Receiver<bool>,
+) {
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        if frozen.wait_for(|frozen| !frozen).await.is_err() {
+            return;
+        }
+        let read = match from.read(&mut buffer).await {
+            Ok(0) | Err(_) => return,
+            Ok(read) => read,
+        };
+        if frozen.wait_for(|frozen| !frozen).await.is_err() {
+            return;
+        }
+        if to.write_all(&buffer[..read]).await.is_err() {
+            return;
+        }
     }
 }
 
@@ -732,6 +791,13 @@ async fn a_connection_cut_mid_burst_never_reports_an_undelivered_message_as_sent
         received.insert(message.text().unwrap().parse::<usize>().unwrap());
     }
     subscription.disconnect().await;
+
+    // The publishes waiting on the dropped connection share one new connection.
+    assert!(
+        proxy.connections() <= 3,
+        "{} connections for one cut",
+        proxy.connections()
+    );
 }
 
 #[tokio::test]
@@ -890,4 +956,224 @@ async fn a_broker_disconnect_fails_the_publish_at_once() {
         started.elapsed()
     );
     assert!(error.to_string().contains("may or may not"), "{error}");
+}
+
+/// The broker with a packet-size limit and a deny ACL on `forbidden/#`, if configured.
+fn small() -> Option<ConnectionConfig> {
+    let mut small = plain();
+    small.port = env_port("MQTT_E2E_SMALL_PORT")?;
+    Some(small)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn abandoned_publishes_do_not_mix_up_the_results_of_later_ones() {
+    require_broker!();
+    let Some(small) = small() else {
+        return;
+    };
+    let proxy = Proxy::to(small).await;
+    let mqtt = mqtt(proxy.config());
+    mqtt.publish("warm/up", "x")
+        .qos(QoS::AtLeastOnce)
+        .await
+        .unwrap();
+
+    // Callers give up (their futures are dropped) while the connection is stalled and the
+    // queue is full.
+    proxy.freeze();
+    let abandoned: Vec<_> = (0..400)
+        .map(|i| {
+            let mqtt = mqtt.clone();
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(200),
+                    mqtt.publish(format!("abandoned/{i}"), "x")
+                        .qos(QoS::AtLeastOnce)
+                        .into_future(),
+                )
+                .await;
+            })
+        })
+        .collect();
+    for task in abandoned {
+        task.await.unwrap();
+    }
+    proxy.thaw();
+
+    let publishes: Vec<_> = (0..60)
+        .map(|i| {
+            let mqtt = mqtt.clone();
+            let topic = if i % 2 == 0 {
+                format!("forbidden/{i}")
+            } else {
+                format!("allowed/{i}")
+            };
+            tokio::spawn(async move {
+                let result = mqtt.publish(&topic, "x").qos(QoS::AtLeastOnce).await;
+                (topic, result)
+            })
+        })
+        .collect();
+
+    for publish in publishes {
+        let (topic, result) = publish.await.unwrap();
+        match result {
+            Ok(()) => assert!(topic.starts_with("allowed"), "{topic} was reported as sent"),
+            Err(error) => assert!(
+                topic.starts_with("forbidden") && error.to_string().contains("NotAuthorized"),
+                "{topic}: {error}"
+            ),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_half_open_connection_is_replaced_after_a_timeout() {
+    require_broker!();
+    let mut config = plain();
+    config.timeout = Duration::from_secs(1);
+    let proxy = Proxy::to(config).await;
+    let mqtt = mqtt(proxy.config());
+    mqtt.publish("half/open", "before")
+        .qos(QoS::AtLeastOnce)
+        .await
+        .unwrap();
+
+    proxy.freeze();
+    let error = mqtt
+        .publish("half/open", "lost")
+        .qos(QoS::AtLeastOnce)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("didn't acknowledge"), "{error}");
+
+    let started = Instant::now();
+    mqtt.publish("half/open", "after")
+        .qos(QoS::AtLeastOnce)
+        .await
+        .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(proxy.connections(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn many_concurrent_rejected_qos_2_publishes_do_not_hold_up_others() {
+    require_broker!();
+    let Some(mut small) = small() else {
+        return;
+    };
+    small.timeout = Duration::from_secs(2);
+    let mqtt = mqtt(small);
+    let topic = unique("mixed");
+
+    let started = Instant::now();
+    let publishes: Vec<_> = (0..400)
+        .map(|i| {
+            let mqtt = mqtt.clone();
+            let topic = if i % 5 == 0 {
+                format!("forbidden/{i}")
+            } else {
+                format!("{topic}/{i}")
+            };
+            let qos = [QoS::AtMostOnce, QoS::AtLeastOnce, QoS::ExactlyOnce][i % 3];
+            tokio::spawn(async move {
+                let result = mqtt.publish(&topic, "x").qos(qos).await;
+                (topic, qos, result)
+            })
+        })
+        .collect();
+
+    for publish in publishes {
+        let (topic, qos, result) = publish.await.unwrap();
+        if topic.starts_with("forbidden") {
+            // Mosquitto drops a denied QoS 0 publish silently.
+            if qos != QoS::AtMostOnce {
+                let error = result.expect_err(&topic);
+                assert!(
+                    error.to_string().contains("NotAuthorized"),
+                    "{topic}: {error}"
+                );
+            }
+        } else {
+            result.unwrap_or_else(|error| panic!("{topic} at {qos:?}: {error}"));
+        }
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "took {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_timed_out_publish_never_claims_it_was_not_sent() {
+    require_broker!();
+    let mut config = plain();
+    config.timeout = Duration::from_secs(1);
+    let proxy = Proxy::to(config).await;
+    let mqtt = mqtt(proxy.config());
+    mqtt.publish("timed/out", "warm")
+        .qos(QoS::AtLeastOnce)
+        .await
+        .unwrap();
+
+    proxy.freeze();
+    let publishes: Vec<_> = (0..100)
+        .map(|i| {
+            let mqtt = mqtt.clone();
+            tokio::spawn(async move {
+                mqtt.publish(format!("timed/out/{i}"), "x")
+                    .qos(QoS::ExactlyOnce)
+                    .await
+            })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    proxy.thaw();
+
+    for publish in publishes {
+        // Each may still arrive once the connection recovers, so no error may say otherwise.
+        let error = publish.await.unwrap().unwrap_err().to_string();
+        assert!(error.contains("may still"), "{error}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_flood_of_rejected_qos_2_publishes_does_not_fail_good_ones() {
+    require_broker!();
+    let Some(mut small) = small() else {
+        return;
+    };
+    small.timeout = Duration::from_secs(3);
+    let mqtt = mqtt(small);
+    let topic = unique("flood");
+
+    let publishes: Vec<_> = (0..1500)
+        .map(|i| {
+            let mqtt = mqtt.clone();
+            let topic = if i % 5 == 0 {
+                format!("forbidden/{i}")
+            } else {
+                format!("{topic}/{i}")
+            };
+            let qos = [QoS::AtLeastOnce, QoS::ExactlyOnce, QoS::ExactlyOnce][i % 3];
+            tokio::spawn(async move {
+                let result = mqtt.publish(&topic, "x").qos(qos).await;
+                (topic, result)
+            })
+        })
+        .collect();
+
+    for publish in publishes {
+        let (topic, result) = publish.await.unwrap();
+        if topic.starts_with("forbidden") {
+            assert!(result.is_err(), "{topic} was reported as sent");
+        } else {
+            result.unwrap_or_else(|error| panic!("{topic}: {error}"));
+        }
+    }
 }

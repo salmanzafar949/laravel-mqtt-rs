@@ -54,6 +54,25 @@ pub(crate) fn connection_failed(
         ConnectionError::ConnectionRefused(code) => Error::msg(format!(
             "the MQTT broker at {broker} refused the connection: {code:?}"
         )),
+        ConnectionError::MqttState(StateError::ServerDisconnect {
+            reason_code,
+            reason_string,
+        }) => {
+            let detail = reason_string
+                .as_ref()
+                .map(|detail| format!(" ({detail})"))
+                .unwrap_or_default();
+            Error::msg(format!(
+                "the MQTT broker at {broker} closed the connection: {reason_code:?}{detail}"
+            ))
+        }
+        ConnectionError::Io(error)
+        | ConnectionError::MqttState(
+            StateError::Io(error)
+            | StateError::Deserialization(rumqttc::v5::mqttbytes::Error::Io(error)),
+        ) => Error::msg(format!(
+            "the connection to the MQTT broker at {broker} failed: {error}"
+        )),
         error => Error::msg(format!("MQTT connection to {broker} failed: {error}")),
     }
 }
