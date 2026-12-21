@@ -1,5 +1,6 @@
 //! The `Mqtt` service: publish, subscribe, queue, and a fake for tests.
 
+use std::collections::HashMap;
 use std::future::{Future, IntoFuture};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -11,8 +12,9 @@ use rumqttc::v5::mqttbytes::matches;
 use rumqttc::v5::mqttbytes::v5::PublishProperties;
 use tokio::sync::Notify;
 
-use crate::connection::{Live, Outbound, publish_once};
+use crate::connection::{Live, Outbound};
 use crate::job::PublishMqttMessage;
+use crate::publisher::Publisher;
 use crate::topic::{validate_filter, validate_topic};
 use crate::{Message, MqttConfig, QoS};
 
@@ -24,7 +26,7 @@ pub struct Mqtt {
 }
 
 enum Inner {
-    Real(MqttConfig),
+    Real(MqttConfig, Publishers),
     Fake(Recorder),
 }
 
@@ -32,7 +34,7 @@ impl Mqtt {
     /// The real client for `config`.
     pub fn new(config: MqttConfig) -> Self {
         Self {
-            inner: Arc::new(Inner::Real(config)),
+            inner: Arc::new(Inner::Real(config, Publishers::default())),
         }
     }
 
@@ -75,7 +77,7 @@ impl Mqtt {
     fn recorder(&self) -> &Recorder {
         match &*self.inner {
             Inner::Fake(recorder) => recorder,
-            Inner::Real(_) => panic!(
+            Inner::Real(..) => panic!(
                 "this assertion needs `Mqtt::fake()`; swap it in with `app.swap(Mqtt::fake())`"
             ),
         }
@@ -227,7 +229,7 @@ impl Mqtt {
 impl std::fmt::Debug for Mqtt {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &*self.inner {
-            Inner::Real(config) => f.debug_tuple("Mqtt").field(config).finish(),
+            Inner::Real(config, _) => f.debug_tuple("Mqtt").field(config).finish(),
             Inner::Fake(_) => f.write_str("Mqtt::fake()"),
         }
     }
@@ -311,7 +313,7 @@ impl PendingPublish {
                 });
                 Ok(())
             }
-            Inner::Real(_) => PublishMqttMessage::from_message(Some(connection), &message)
+            Inner::Real(..) => PublishMqttMessage::from_message(Some(connection), &message)
                 .dispatch()
                 .await
                 .map(|_| ()),
@@ -323,7 +325,7 @@ impl PendingPublish {
         validate_topic(&self.topic)?;
 
         let (name, qos, retain) = match &*self.mqtt.inner {
-            Inner::Real(config) => {
+            Inner::Real(config, _) => {
                 let (name, connection) = config.connection(self.connection.as_deref())?;
                 (
                     name.to_owned(),
@@ -376,20 +378,19 @@ impl PendingPublish {
                 });
                 Ok(())
             }
-            Inner::Real(config) => {
+            Inner::Real(config, publishers) => {
                 let (_, settings) = config.connection(Some(&connection))?;
 
-                publish_once(
-                    settings,
-                    Outbound {
+                publishers
+                    .get(&connection, settings)?
+                    .publish(Outbound {
                         topic: message.topic,
                         payload: message.payload,
                         qos: message.qos,
                         retain: message.retain,
                         properties: self.properties,
-                    },
-                )
-                .await
+                    })
+                    .await
             }
         }
     }
@@ -456,7 +457,7 @@ impl PendingSubscribe {
                     },
                 })
             }
-            Inner::Real(config) => {
+            Inner::Real(config, _) => {
                 let (name, settings) = config.connection(self.connection.as_deref())?;
                 let live = Live::connect(settings, &self.filters, self.qos.unwrap_or(settings.qos))
                     .await?;
@@ -568,6 +569,27 @@ struct Recorder {
     subscriptions: Mutex<Vec<(String, Vec<String>)>>,
     inbox: Mutex<Vec<Message>>,
     arrived: Notify,
+}
+
+/// The shared publishing connection of each named connection, opened on first use.
+#[derive(Default)]
+struct Publishers(Mutex<HashMap<String, Arc<Publisher>>>);
+
+impl Publishers {
+    fn get(&self, name: &str, settings: &crate::ConnectionConfig) -> Result<Arc<Publisher>> {
+        let mut publishers = lock(&self.0);
+
+        if let Some(publisher) = publishers.get(name)
+            && !publisher.is_stopped()
+        {
+            return Ok(Arc::clone(publisher));
+        }
+
+        let publisher = Publisher::start(settings)?;
+        publishers.insert(name.to_owned(), Arc::clone(&publisher));
+
+        Ok(publisher)
+    }
 }
 
 struct Record {

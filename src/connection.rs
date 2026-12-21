@@ -1,5 +1,5 @@
-//! The wire side: one-shot publishes that wait for the broker's acknowledgement, and a
-//! long-lived, reconnecting subscriber.
+//! The subscriber side: a long-lived, reconnecting subscription, plus helpers shared with the
+//! publisher.
 
 use std::collections::VecDeque;
 use std::hash::{BuildHasher, RandomState};
@@ -9,8 +9,7 @@ use bytes::Bytes;
 use laravel::{Error, Result};
 use rumqttc::Outgoing;
 use rumqttc::v5::mqttbytes::v5::{
-    DisconnectReasonCode, Filter, Packet, PubAckReason, PubCompReason, PubRecReason, Publish,
-    PublishProperties, SubscribeReasonCode,
+    DisconnectReasonCode, Filter, Packet, Publish, PublishProperties, SubscribeReasonCode,
 };
 use rumqttc::v5::{AsyncClient, ConnectionError, Event, EventLoop, StateError};
 
@@ -41,100 +40,12 @@ pub(crate) struct Outbound {
     pub properties: PublishProperties,
 }
 
-/// Connect, publish one message, wait for the acknowledgement its QoS calls for and disconnect.
-/// The whole exchange is bounded by the connection's `timeout`.
-pub(crate) async fn publish_once(config: &ConnectionConfig, message: Outbound) -> Result<()> {
-    let options = config.options(&random_client_id(), false)?;
-    let (client, mut events) = AsyncClient::new(options, CHANNEL_CAPACITY);
-    let qos = message.qos;
-    let topic = message.topic.clone();
-    let mut connected = false;
-
-    let exchange = async {
-        client
-            .publish_with_properties(
-                message.topic,
-                qos.to_rumqttc(),
-                message.retain,
-                message.payload,
-                message.properties,
-            )
-            .await
-            .map_err(|error| Error::msg(format!("couldn't queue the MQTT publish: {error}")))?;
-
-        loop {
-            match events.poll().await {
-                Ok(Event::Incoming(Packet::ConnAck(_))) => connected = true,
-                Ok(Event::Outgoing(Outgoing::Publish(_))) if qos == QoS::AtMostOnce => {
-                    return Ok(());
-                }
-                Ok(Event::Incoming(Packet::PubAck(ack))) => {
-                    return match ack.reason {
-                        PubAckReason::Success | PubAckReason::NoMatchingSubscribers => Ok(()),
-                        reason => Err(rejected(
-                            &topic,
-                            format!("{reason:?}"),
-                            ack.properties.and_then(|p| p.reason_string),
-                        )),
-                    };
-                }
-                Ok(Event::Incoming(Packet::PubRec(rec))) => match rec.reason {
-                    PubRecReason::Success | PubRecReason::NoMatchingSubscribers => {}
-                    reason => {
-                        return Err(rejected(
-                            &topic,
-                            format!("{reason:?}"),
-                            rec.properties.and_then(|p| p.reason_string),
-                        ));
-                    }
-                },
-                Ok(Event::Incoming(Packet::PubComp(comp))) => {
-                    return match comp.reason {
-                        PubCompReason::Success => Ok(()),
-                        reason => Err(rejected(&topic, format!("{reason:?}"), None)),
-                    };
-                }
-                Ok(Event::Incoming(Packet::Disconnect(disconnect))) => {
-                    return Err(Error::msg(format!(
-                        "the MQTT broker disconnected: {:?}",
-                        disconnect.reason_code
-                    )));
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    return Err(connection_failed(
-                        &format!("{}:{}", config.host, config.port),
-                        config,
-                        &error,
-                    ));
-                }
-            }
-        }
-    };
-
-    let result = match tokio::time::timeout(config.timeout, exchange).await {
-        Ok(result) => result,
-        Err(_) if connected => Err(Error::msg(format!(
-            "the MQTT broker at {}:{} didn't acknowledge the message on `{topic}` within {:?}",
-            config.host, config.port, config.timeout
-        ))),
-        Err(_) => Err(Error::msg(format!(
-            "the MQTT broker at {}:{} didn't respond within {:?}",
-            config.host, config.port, config.timeout
-        ))),
-    };
-
-    // Say goodbye only on success: after a failure the broker isn't listening, and waiting for
-    // it would stretch the timeout.
-    if result.is_ok() {
-        disconnect(&client, &mut events).await;
-    }
-
-    result
-}
-
 /// A connection error, worded the same way whichever timeout fired first.
-fn connection_failed(broker: &str, config: &ConnectionConfig, error: &ConnectionError) -> Error {
+pub(crate) fn connection_failed(
+    broker: &str,
+    config: &ConnectionConfig,
+    error: &ConnectionError,
+) -> Error {
     match error {
         ConnectionError::Timeout(_) => Error::msg(format!(
             "the MQTT broker at {broker} didn't respond within {:?}",
@@ -147,7 +58,7 @@ fn connection_failed(broker: &str, config: &ConnectionConfig, error: &Connection
     }
 }
 
-fn rejected(topic: &str, reason: String, detail: Option<String>) -> Error {
+pub(crate) fn rejected(topic: &str, reason: String, detail: Option<String>) -> Error {
     let detail = detail
         .map(|detail| format!(" ({detail})"))
         .unwrap_or_default();

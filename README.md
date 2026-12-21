@@ -90,8 +90,16 @@ mqtt.publish("orders/created", serde_json::to_vec(&order)?)
     .await?;
 ```
 
-Every publish uses its own short connection: a clean session, a random client id, and no Last
-Will. It fails if the broker doesn't acknowledge the message within `MQTT_TIMEOUT` seconds.
+Publishes share one connection per broker, opened on the first publish and kept open (with a
+clean session, a random client id and no Last Will). Many publishes can be in flight on it at
+once, and each call waits only for its own acknowledgement, so publishing is fast even over TLS.
+If the connection drops, the next publish reconnects; if the broker is down, the publish fails
+straight away instead of waiting out the timeout.
+
+A publish fails if the broker doesn't acknowledge it within `MQTT_TIMEOUT` seconds. A message
+larger than the broker accepts is refused before it's sent. A publish that timed out may still
+reach the broker later, once the connection recovers, so a retry can deliver it twice; QoS 1
+allows duplicates anyway.
 
 ### Queued publishing
 
@@ -243,7 +251,7 @@ mqtt.publish("line/1/state", "running").on("factory").await?;
 
 - Mutual TLS needs a CA file (`MQTT_CERT_FILE`); a client certificate can't be combined with the
   system's trust store yet. For AWS IoT, download Amazon's root CA and point `MQTT_CERT_FILE` at it.
-- Publishes always connect with a random client id, so brokers that only accept specific client
+- The publishing connection uses a random client id, so brokers that only accept specific client
   ids can be used for subscribing but not yet for publishing.
 
 ## Testing

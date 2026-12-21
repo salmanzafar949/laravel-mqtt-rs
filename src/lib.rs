@@ -13,6 +13,7 @@ mod job;
 mod message;
 mod mqtt;
 mod provider;
+mod publisher;
 mod topic;
 
 pub use crate::config::{ConnectionConfig, LastWill, MqttConfig, QoS};

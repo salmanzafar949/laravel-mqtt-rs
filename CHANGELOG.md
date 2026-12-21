@@ -3,6 +3,18 @@
 All notable changes to `laravel-mqtt-rs` are documented here. This project follows
 [Semantic Versioning](https://semver.org/); before 1.0, minor versions may break the API.
 
+## [0.3.0] - 2026-12-21
+
+### Changed
+- **Publishes share one connection per broker** instead of connecting for every message. It's
+  opened on the first publish and kept open, and publishes are pipelined on it: many can be in
+  flight at once, and each call waits only for its own acknowledgement. 300 sequential QoS 1
+  publishes over TLS took 13.9 s with 0.2.0 and 74 ms now; locally without TLS, 1,000 concurrent
+  publishes went from 108 ms to 65 ms.
+- If the connection drops, the next publish reconnects. If the broker is down, a publish fails
+  straight away with the connection error instead of waiting out the timeout.
+- A message larger than the broker's maximum packet size is refused before it's sent.
+
 ## [0.2.0] - 2026-12-21
 
 Fixes from two independent end-user QA passes. 0.2.0 rather than 0.1.1 because when messages

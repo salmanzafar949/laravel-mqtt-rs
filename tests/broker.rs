@@ -490,3 +490,185 @@ async fn fractional_timeouts_are_exact() {
         "subscribe took {elapsed:?}"
     );
 }
+
+/// A TCP proxy to the plain broker that counts connections and can cut them all.
+struct Proxy {
+    port: u16,
+    accepted: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    links: std::sync::Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    _accept: tokio::task::JoinHandle<()>,
+}
+
+impl Proxy {
+    async fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let target = plain();
+        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let links = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (count, all) = (accepted.clone(), links.clone());
+
+        let accept = tokio::spawn(async move {
+            loop {
+                let Ok((mut inbound, _)) = listener.accept().await else {
+                    return;
+                };
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let target = format!("{}:{}", target.host, target.port);
+                let link = tokio::spawn(async move {
+                    if let Ok(mut outbound) = tokio::net::TcpStream::connect(target).await {
+                        let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                    }
+                });
+                all.lock().unwrap().push(link);
+            }
+        });
+
+        Self {
+            port,
+            accepted,
+            links,
+            _accept: accept,
+        }
+    }
+
+    fn connections(&self) -> usize {
+        self.accepted.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Drop every proxied connection, as a network failure would.
+    fn cut(&self) {
+        for link in self.links.lock().unwrap().drain(..) {
+            link.abort();
+        }
+    }
+
+    fn config(&self) -> ConnectionConfig {
+        let mut config = plain();
+        config.port = self.port;
+        config
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn publishes_share_one_connection() {
+    require_broker!();
+    let proxy = Proxy::start().await;
+    let mqtt = mqtt(proxy.config());
+    let topic = unique("reuse");
+
+    for i in 0..50 {
+        mqtt.publish(&topic, format!("m{i}"))
+            .qos(QoS::AtLeastOnce)
+            .await
+            .unwrap();
+    }
+
+    assert_eq!(
+        proxy.connections(),
+        1,
+        "50 publishes should use one connection"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_publishes_are_each_acknowledged_and_delivered() {
+    require_broker!();
+    let mqtt = mqtt(plain());
+    let topic = unique("pipelined");
+    let mut subscription = mqtt
+        .subscribe([format!("{topic}/#")])
+        .qos(QoS::ExactlyOnce)
+        .await
+        .unwrap();
+
+    let publishes: Vec<_> = (0..300)
+        .map(|i| {
+            let mqtt = mqtt.clone();
+            let topic = topic.clone();
+            let qos = [QoS::AtMostOnce, QoS::AtLeastOnce, QoS::ExactlyOnce][i % 3];
+            tokio::spawn(async move {
+                mqtt.publish(format!("{topic}/{i}"), format!("{i}"))
+                    .qos(qos)
+                    .await
+            })
+        })
+        .collect();
+
+    for publish in publishes {
+        publish.await.unwrap().unwrap();
+    }
+
+    let mut seen = std::collections::BTreeSet::new();
+    while seen.len() < 300 {
+        let message = recv(&mut subscription).await;
+        assert_eq!(
+            message.topic,
+            format!("{topic}/{}", message.text().unwrap())
+        );
+        seen.insert(message.text().unwrap().parse::<usize>().unwrap());
+    }
+
+    assert_eq!(seen.len(), 300);
+    subscription.disconnect().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn publishing_recovers_after_the_connection_drops() {
+    require_broker!();
+    let proxy = Proxy::start().await;
+    let mqtt = mqtt(proxy.config());
+    let topic = unique("recover");
+
+    mqtt.publish(&topic, "before")
+        .qos(QoS::AtLeastOnce)
+        .await
+        .unwrap();
+    proxy.cut();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // The next publish reconnects (possibly after noticing the drop) and goes through.
+    let started = Instant::now();
+    mqtt.publish(&topic, "after")
+        .qos(QoS::AtLeastOnce)
+        .await
+        .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(proxy.connections(), 2);
+}
+
+#[tokio::test]
+async fn an_oversized_message_fails_without_disturbing_other_publishes() {
+    require_broker!();
+    // A broker with `max_packet_size` set (it's sent in CONNACK).
+    let Some(port) = env_port("MQTT_E2E_SMALL_PORT") else {
+        return;
+    };
+    let mut small = plain();
+    small.port = port;
+    let mqtt = mqtt(small);
+    let topic = unique("oversized");
+
+    mqtt.publish(&topic, "first")
+        .qos(QoS::AtLeastOnce)
+        .await
+        .unwrap();
+
+    let error = mqtt
+        .publish(&topic, vec![0u8; 64 * 1024])
+        .qos(QoS::AtLeastOnce)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("accepts at most"), "{error}");
+
+    for i in 0..20 {
+        mqtt.publish(&topic, format!("after-{i}"))
+            .qos(QoS::AtLeastOnce)
+            .await
+            .unwrap();
+    }
+}
