@@ -133,8 +133,10 @@ pub(crate) struct Live {
     host: String,
 }
 
-/// QoS 0 messages held for a slow handler before newer ones are dropped.
+/// QoS 0 messages (and their payload bytes) held for a slow handler before newer ones are
+/// dropped.
 const QOS0_BUFFER: usize = 10_000;
+const QOS0_BUFFER_BYTES: usize = 64 * 1024 * 1024;
 
 /// How long a connection must have stayed up for the backoff to start again from the beginning.
 const STABLE: Duration = Duration::from_secs(10);
@@ -155,8 +157,9 @@ struct Shared {
     generation: AtomicU64,
     /// The broker accepted the connection at least once.
     connected: AtomicBool,
-    /// QoS 0 messages waiting in the queue.
+    /// QoS 0 messages waiting in the queue, and their payload bytes.
     queued_qos0: AtomicUsize,
+    queued_qos0_bytes: AtomicUsize,
     /// The subscription is disconnecting: don't reconnect.
     stopping: AtomicBool,
     stop: Notify,
@@ -192,6 +195,7 @@ impl Live {
             generation: AtomicU64::new(0),
             connected: AtomicBool::new(false),
             queued_qos0: AtomicUsize::new(0),
+            queued_qos0_bytes: AtomicUsize::new(0),
             stopping: AtomicBool::new(false),
             stop: Notify::new(),
         });
@@ -252,6 +256,9 @@ impl Live {
 
                     if qos0 {
                         self.shared.queued_qos0.fetch_sub(1, Ordering::SeqCst);
+                        self.shared
+                            .queued_qos0_bytes
+                            .fetch_sub(publish.payload.len(), Ordering::SeqCst);
                     }
 
                     // It arrived on a connection that has since dropped, unacknowledged: a
@@ -495,16 +502,26 @@ impl Driver {
     /// Hand a message to the subscription. QoS 0 messages beyond the buffer are dropped.
     fn forward(&self, publish: Publish, overflowing: &mut bool) -> Next {
         if publish.qos == rumqttc::v5::mqttbytes::QoS::AtMostOnce {
-            if self.shared.queued_qos0.load(Ordering::SeqCst) >= QOS0_BUFFER {
+            let count = self.shared.queued_qos0.load(Ordering::SeqCst);
+            let bytes = self.shared.queued_qos0_bytes.load(Ordering::SeqCst);
+
+            if count >= QOS0_BUFFER || bytes + publish.payload.len() > QOS0_BUFFER_BYTES {
                 if !*overflowing {
                     *overflowing = true;
-                    tracing::warn!(broker = %self.host, "QoS 0 MQTT messages are arriving faster than they're handled; dropping them");
+                    tracing::warn!(broker = %self.host, "QoS 0 MQTT messages are arriving faster than they're handled; dropping them until the backlog halves");
                 }
                 return Next::Continue;
             }
 
-            *overflowing = false;
+            // Warn again only after the backlog has come down.
+            if count <= QOS0_BUFFER / 2 && bytes <= QOS0_BUFFER_BYTES / 2 {
+                *overflowing = false;
+            }
+
             self.shared.queued_qos0.fetch_add(1, Ordering::SeqCst);
+            self.shared
+                .queued_qos0_bytes
+                .fetch_add(publish.payload.len(), Ordering::SeqCst);
         }
 
         let generation = self.shared.generation.load(Ordering::SeqCst);

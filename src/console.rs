@@ -169,6 +169,8 @@ pub async fn subscribe(
 
     loop {
         tokio::select! {
+            biased;
+            () = shutdown.wait() => break,
             received = subscription.recv() => {
                 let message = match received {
                     Ok(message) => message,
@@ -177,6 +179,12 @@ pub async fn subscribe(
                         return Ok(1);
                     }
                 };
+
+                // A shutdown arrived while messages were waiting: leave this one to the broker.
+                if shutdown.is_requested() {
+                    subscription.keep_unacknowledged();
+                    break;
+                }
 
                 // Silenced by the console's global `--quiet`.
                 console.line(format!("[{}] {}", message.topic, printable(&message.payload)));
@@ -188,7 +196,6 @@ pub async fn subscribe(
                     break;
                 }
             }
-            () = shutdown.wait() => break,
         }
     }
 

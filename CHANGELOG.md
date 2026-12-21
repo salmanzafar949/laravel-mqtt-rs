@@ -21,16 +21,20 @@ now stop the boot, and some error messages are worded differently.
   redelivered messages that had been handled. The subscriber now waits for the broker to close.
 - **A rejected re-subscription after a reconnect was silent**, leaving the subscriber waiting
   forever. `recv` now returns the error, and `mqtt:subscribe` exits.
-- Acknowledgements are sent as soon as a message is handled (they could wait behind buffered
-  messages), and messages buffered from a dropped connection are no longer handed out again
-  ahead of the broker's redelivery.
+- A message's acknowledgement goes out as soon as `recv` is called for the next one (it could
+  wait behind buffered messages), and messages buffered from a dropped connection are no longer
+  handed out again ahead of the broker's redelivery. Far fewer messages come twice after a
+  dropped connection or a crash, though delivery remains at least once.
 - The reconnect backoff starts again from 1 second once a connection has stayed up, and is no
   longer skipped when `recv` is cancelled.
-- The "same client id" warning no longer fires for other kinds of disconnects.
-- SIGINT or SIGTERM while `mqtt:subscribe` is still connecting stops it at once.
+- The "same client id" warning no longer fires when the broker disconnects for another reason
+  (it still does when the network drops within 5 seconds of connecting with a fixed client id).
+- SIGINT or SIGTERM while `mqtt:subscribe` is still connecting stops it at once, and once a
+  shutdown arrives no further waiting message is started.
 - A subscription larger than the broker's maximum packet size, a SUBACK that answers only some
   of the filters, and topics or filters with control characters are reported clearly instead of
-  dropping the connection. Long filters are shortened in error messages.
+  dropping the connection. Topics and filters in error messages are shortened, with control
+  characters escaped.
 - A `ConnectionConfig` made in code is checked when it's used, like the configured ones: a
   persistent session without a client id no longer silently uses a clean session.
 - A queued publish the broker rejects, or that's larger than it accepts, fails at once instead
@@ -44,7 +48,8 @@ now stop the boot, and some error messages are worded differently.
 - Port 0, an empty host and a keep-alive over 65,535 seconds stop the boot. Validation errors
   name both the `ConnectionConfig` field and the environment variable.
 - Subscribers tell the broker to send at most 64 unacknowledged messages at once, and hold up to
-  10,000 QoS 0 messages for a slow handler (more are dropped, with a warning).
+  10,000 QoS 0 messages (64 MB of payload) for a slow handler; more are dropped, with one warning
+  until the backlog halves.
 - `mqtt:subscribe` prints binary payloads as their size. Reconnects are logged at `info`.
 - Fake assertions show the expected payload, and the subscriptions made.
 - Error messages for connections are worded consistently.

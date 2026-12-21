@@ -42,12 +42,26 @@ fn forbidden_character(text: &str) -> Option<char> {
     })
 }
 
-/// `text`, cut to 100 characters for an error message.
+/// `text` for an error message: control characters escaped (they'd act on the terminal), and
+/// cut to 100 characters.
 pub(crate) fn shorten(text: &str) -> String {
-    match text.char_indices().nth(100) {
-        Some((end, _)) => format!("{}…", &text[..end]),
-        None => text.to_owned(),
-    }
+    let (text, cut) = match text.char_indices().nth(100) {
+        Some((end, _)) => (&text[..end], "…"),
+        None => (text, ""),
+    };
+
+    let escaped: String = text
+        .chars()
+        .map(|c| {
+            if c.is_control() {
+                c.escape_default().to_string()
+            } else {
+                c.to_string()
+            }
+        })
+        .collect();
+
+    format!("{escaped}{cut}")
 }
 
 /// Check a topic filter to subscribe to. `+` must fill a whole level and `#` must be the last
@@ -160,6 +174,14 @@ mod tests {
             );
         }
         assert!(validate_topic("caf\u{e9}/\u{1f600}").is_ok());
+    }
+
+    #[test]
+    fn control_characters_are_escaped_in_errors() {
+        let error = validate_filter("a/\u{1b}[31mred").unwrap_err().to_string();
+
+        assert!(!error.contains('\u{1b}'), "{error:?}");
+        assert!(error.contains("\\u{1b}"), "{error:?}");
     }
 
     #[test]

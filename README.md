@@ -211,8 +211,8 @@ that's a few thousand a second. If messages arrive faster than that, the broker 
 the subscriber and drops what doesn't fit (Mosquitto's `max_queued_messages`, 1000 by default).
 Raise that limit, keep listeners fast (queue the slow work), or spread the load across several
 subscribers with a shared subscription. The subscriber itself holds at most 64 unacknowledged
-QoS 1 and 2 messages (it tells the broker so), and up to 10,000 QoS 0 messages; QoS 0 messages
-beyond that are dropped, with a warning.
+QoS 1 and 2 messages (it tells the broker so), and up to 10,000 QoS 0 messages or 64 MB of their
+payloads; QoS 0 messages beyond that are dropped, with a warning.
 
 ### From code
 
