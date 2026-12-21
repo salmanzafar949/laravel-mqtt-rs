@@ -136,6 +136,16 @@ jobs:
           MQTT_E2E_SMALL_PORT: '1890'
         run: MQTT_E2E_CERTS="$RUNNER_TEMP/certs" cargo test --test broker --test notifications
 
+      - name: Broker tests over MQTT 3.1.1
+        env:
+          MQTT_E2E: '1'
+          MQTT_E2E_PROTOCOL: '3.1.1'
+          MQTT_E2E_AUTH_PORT: '1884'
+          MQTT_E2E_TLS_PORT: '8883'
+          MQTT_E2E_MTLS_PORT: '8884'
+          MQTT_E2E_SMALL_PORT: '1890'
+        run: MQTT_E2E_CERTS="$RUNNER_TEMP/certs" cargo test --test broker
+
   release:
     name: Publish to crates.io
     # Only from main, and only once every check above has passed.

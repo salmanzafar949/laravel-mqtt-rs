@@ -9,7 +9,7 @@ use std::future::IntoFuture;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use laravel_mqtt::{ConnectionConfig, LastWill, Mqtt, MqttConfig, QoS};
+use laravel_mqtt::{ConnectionConfig, LastWill, Mqtt, MqttConfig, Protocol, QoS};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -26,14 +26,45 @@ macro_rules! require_broker {
     };
 }
 
+/// The protocol under test: `MQTT_E2E_PROTOCOL=3.1.1` runs the suite over MQTT 3.1.1.
+fn protocol() -> Protocol {
+    std::env::var("MQTT_E2E_PROTOCOL")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or_default()
+}
+
+macro_rules! require_mqtt5 {
+    () => {
+        if protocol() == Protocol::V311 {
+            eprintln!("skipped: MQTT 5 only");
+            return;
+        }
+    };
+}
+
+/// A connection to `host` in the protocol under test.
+fn config_for(host: &str) -> ConnectionConfig {
+    let mut config = ConnectionConfig::new(host);
+    config.protocol = protocol();
+    config
+}
+
+/// CONNACK (connection accepted, no session) in the protocol under test.
+fn connack() -> &'static [u8] {
+    match protocol() {
+        Protocol::V311 => &[0x20, 0x02, 0x00, 0x00],
+        _ => &[0x20, 0x03, 0x00, 0x00, 0x00],
+    }
+}
+
 fn env_port(key: &str) -> Option<u16> {
     std::env::var(key).ok()?.parse().ok()
 }
 
 fn plain() -> ConnectionConfig {
-    let mut connection = ConnectionConfig::new(
-        std::env::var("MQTT_E2E_HOST").unwrap_or_else(|_| "127.0.0.1".into()),
-    );
+    let mut connection =
+        config_for(&std::env::var("MQTT_E2E_HOST").unwrap_or_else(|_| "127.0.0.1".into()));
     connection.port = env_port("MQTT_E2E_PORT").unwrap_or(1883);
     connection.timeout = Duration::from_secs(5);
     connection
@@ -61,6 +92,7 @@ async fn recv(subscription: &mut laravel_mqtt::Subscription) -> laravel_mqtt::Me
 #[tokio::test]
 async fn qos_0_1_and_2_round_trip_with_mqtt5_properties() {
     require_broker!();
+    require_mqtt5!();
     let mqtt = mqtt(plain());
     let topic = unique("qos");
     let mut subscription = mqtt
@@ -233,7 +265,7 @@ async fn a_broker_that_never_answers_times_out() {
     require_broker!();
     // Accepts TCP (the backlog) but never sends CONNACK.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let mut silent = ConnectionConfig::new("127.0.0.1");
+    let mut silent = config_for("127.0.0.1");
     silent.port = listener.local_addr().unwrap().port();
     silent.timeout = Duration::from_secs(1);
 
@@ -262,14 +294,11 @@ async fn a_missing_puback_times_out() {
         let (mut socket, _) = listener.accept().await.unwrap();
         let mut buffer = [0u8; 1024];
         let _ = socket.read(&mut buffer).await;
-        socket
-            .write_all(&[0x20, 0x03, 0x00, 0x00, 0x00])
-            .await
-            .unwrap();
+        socket.write_all(connack()).await.unwrap();
         tokio::time::sleep(Duration::from_secs(10)).await;
     });
 
-    let mut connection = ConnectionConfig::new("127.0.0.1");
+    let mut connection = config_for("127.0.0.1");
     connection.port = port;
     connection.timeout = Duration::from_secs(1);
 
@@ -287,7 +316,7 @@ async fn a_missing_puback_times_out() {
 #[tokio::test]
 async fn a_refused_connection_fails_fast() {
     require_broker!();
-    let mut nothing = ConnectionConfig::new("127.0.0.1");
+    let mut nothing = config_for("127.0.0.1");
     nothing.port = 1;
 
     let started = Instant::now();
@@ -324,7 +353,7 @@ async fn tls_with_a_private_ca() {
         return;
     };
 
-    let mut tls = ConnectionConfig::new("localhost");
+    let mut tls = config_for("localhost");
     tls.port = port;
     tls.tls = true;
     tls.ca_file = Some(certs.join("ca.crt"));
@@ -346,7 +375,7 @@ async fn mutual_tls() {
         return;
     };
 
-    let mut mtls = ConnectionConfig::new("localhost");
+    let mut mtls = config_for("localhost");
     mtls.port = port;
     mtls.tls = true;
     mtls.ca_file = Some(certs.join("ca.crt"));
@@ -461,7 +490,7 @@ async fn concurrent_publishes_use_little_memory() {
 async fn fractional_timeouts_are_exact() {
     require_broker!();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let mut silent = ConnectionConfig::new("127.0.0.1");
+    let mut silent = config_for("127.0.0.1");
     silent.port = listener.local_addr().unwrap().port();
 
     silent.timeout = Duration::from_millis(500);
@@ -703,6 +732,7 @@ async fn publishing_recovers_after_the_connection_drops() {
 #[tokio::test]
 async fn an_oversized_message_fails_without_disturbing_other_publishes() {
     require_broker!();
+    require_mqtt5!();
     // A broker with `max_packet_size` set (it's sent in CONNACK).
     let Some(port) = env_port("MQTT_E2E_SMALL_PORT") else {
         return;
@@ -803,6 +833,7 @@ async fn a_connection_cut_mid_burst_never_reports_an_undelivered_message_as_sent
 #[tokio::test]
 async fn messages_at_the_size_limit_are_sent_or_refused_never_lost() {
     require_broker!();
+    require_mqtt5!();
     let Some(port) = env_port("MQTT_E2E_SMALL_PORT") else {
         return;
     };
@@ -839,6 +870,7 @@ async fn messages_at_the_size_limit_are_sent_or_refused_never_lost() {
 #[tokio::test(flavor = "multi_thread")]
 async fn rejected_qos_2_publishes_do_not_block_the_connection() {
     require_broker!();
+    require_mqtt5!();
     // The small broker denies `forbidden/#` (an ACL), so it rejects those publishes at PUBREC.
     let Some(port) = env_port("MQTT_E2E_SMALL_PORT") else {
         return;
@@ -885,10 +917,7 @@ async fn fake_broker(respond: &'static [u8]) -> ConnectionConfig {
             tokio::spawn(async move {
                 let mut buffer = vec![0u8; 64 * 1024];
                 let _ = socket.read(&mut buffer).await;
-                socket
-                    .write_all(&[0x20, 0x03, 0x00, 0x00, 0x00])
-                    .await
-                    .unwrap();
+                socket.write_all(connack()).await.unwrap();
                 let mut responded = false;
                 while let Ok(read) = socket.read(&mut buffer).await {
                     if read == 0 {
@@ -903,7 +932,7 @@ async fn fake_broker(respond: &'static [u8]) -> ConnectionConfig {
         }
     });
 
-    let mut connection = ConnectionConfig::new("127.0.0.1");
+    let mut connection = config_for("127.0.0.1");
     connection.port = port;
     connection
 }
@@ -940,6 +969,7 @@ async fn many_unacknowledged_publishes_all_time_out_on_time() {
 #[tokio::test]
 async fn a_broker_disconnect_fails_the_publish_at_once() {
     require_broker!();
+    require_mqtt5!();
     // DISCONNECT, reason 0x80 (unspecified error), no properties.
     let mut connection = fake_broker(&[0xE0, 0x02, 0x80, 0x00]).await;
     connection.timeout = Duration::from_secs(5);
@@ -968,6 +998,7 @@ fn small() -> Option<ConnectionConfig> {
 #[tokio::test(flavor = "multi_thread")]
 async fn abandoned_publishes_do_not_mix_up_the_results_of_later_ones() {
     require_broker!();
+    require_mqtt5!();
     let Some(small) = small() else {
         return;
     };
@@ -1063,6 +1094,7 @@ async fn a_half_open_connection_is_replaced_after_a_timeout() {
 #[tokio::test(flavor = "multi_thread")]
 async fn many_concurrent_rejected_qos_2_publishes_do_not_hold_up_others() {
     require_broker!();
+    require_mqtt5!();
     let Some(mut small) = small() else {
         return;
     };
@@ -1145,6 +1177,7 @@ async fn a_timed_out_publish_never_claims_it_was_not_sent() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_flood_of_rejected_qos_2_publishes_does_not_fail_good_ones() {
     require_broker!();
+    require_mqtt5!();
     let Some(mut small) = small() else {
         return;
     };
@@ -1332,7 +1365,7 @@ async fn a_slow_handler_keeps_the_connection() {
 
 #[tokio::test]
 async fn a_persistent_session_without_a_client_id_is_refused() {
-    let mut config = ConnectionConfig::new("127.0.0.1");
+    let mut config = config_for("127.0.0.1");
     config.clean_session = false;
 
     let Err(error) = mqtt(config).subscribe(["a/b"]).await else {
@@ -1360,10 +1393,7 @@ async fn refusing_broker() -> ConnectionConfig {
                 if socket.read(&mut buffer).await.unwrap_or(0) == 0 {
                     return;
                 }
-                socket
-                    .write_all(&[0x20, 0x03, 0x00, 0x00, 0x00])
-                    .await
-                    .unwrap();
+                socket.write_all(connack()).await.unwrap();
 
                 loop {
                     let Ok(read) = socket.read(&mut buffer).await else {
@@ -1374,11 +1404,13 @@ async fn refusing_broker() -> ConnectionConfig {
                     }
                     // SUBSCRIBE: 0x82, a one-byte remaining length here, then the packet id.
                     if buffer[0] == 0x82 && read >= 4 {
-                        let code = if first { 0x01 } else { 0x87 };
-                        socket
-                            .write_all(&[0x90, 0x04, buffer[2], buffer[3], 0x00, code])
-                            .await
-                            .unwrap();
+                        let suback = match (protocol(), first) {
+                            (Protocol::V311, true) => vec![0x90, 0x03, buffer[2], buffer[3], 0x01],
+                            (Protocol::V311, false) => vec![0x90, 0x03, buffer[2], buffer[3], 0x80],
+                            (_, true) => vec![0x90, 0x04, buffer[2], buffer[3], 0x00, 0x01],
+                            (_, false) => vec![0x90, 0x04, buffer[2], buffer[3], 0x00, 0x87],
+                        };
+                        socket.write_all(&suback).await.unwrap();
                         if first {
                             tokio::time::sleep(Duration::from_millis(100)).await;
                             return;
@@ -1389,7 +1421,7 @@ async fn refusing_broker() -> ConnectionConfig {
         }
     });
 
-    let mut config = ConnectionConfig::new("127.0.0.1");
+    let mut config = config_for("127.0.0.1");
     config.port = port;
     config.timeout = Duration::from_secs(2);
     config
@@ -1408,5 +1440,69 @@ async fn a_rejected_resubscription_is_reported() {
         .await
         .expect("recv should fail, not wait forever")
         .expect_err("the resubscription was rejected");
-    assert!(error.to_string().contains("NotAuthorized"), "{error}");
+    assert!(
+        error.to_string().contains("rejected the subscription"),
+        "{error}"
+    );
+}
+
+fn over(protocol: Protocol) -> ConnectionConfig {
+    let mut config = plain();
+    config.protocol = protocol;
+    config
+}
+
+#[tokio::test]
+async fn mqtt_3_1_1_and_mqtt_5_clients_exchange_messages() {
+    require_broker!();
+    for (publisher, subscriber) in [
+        (Protocol::V311, Protocol::V5),
+        (Protocol::V5, Protocol::V311),
+        (Protocol::V311, Protocol::V311),
+    ] {
+        let topic = unique("mixed-protocols");
+        let mut subscription = mqtt(over(subscriber))
+            .subscribe([topic.clone()])
+            .qos(QoS::ExactlyOnce)
+            .await
+            .unwrap();
+        let sender = mqtt(over(publisher));
+
+        for qos in [QoS::AtMostOnce, QoS::AtLeastOnce, QoS::ExactlyOnce] {
+            sender
+                .publish(&topic, format!("{qos:?}"))
+                .qos(qos)
+                .await
+                .unwrap();
+            let message = recv(&mut subscription).await;
+            assert_eq!(message.text().unwrap(), format!("{qos:?}"));
+            assert_eq!(message.qos, qos, "{publisher:?} -> {subscriber:?}");
+        }
+
+        subscription.disconnect().await;
+    }
+}
+
+#[tokio::test]
+async fn mqtt_5_properties_are_refused_on_an_mqtt_3_1_1_connection() {
+    let mqtt = mqtt(over(Protocol::V311));
+
+    let error = mqtt
+        .publish("a/b", "x")
+        .content_type("text/plain")
+        .user_property("k", "v")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("MQTT 3.1.1"), "{error}");
+    assert!(error.contains("a content type"), "{error}");
+
+    let error = mqtt
+        .publish("a/b", "x")
+        .expires_in(Duration::from_secs(5))
+        .queue()
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("a message expiry"), "{error}");
 }

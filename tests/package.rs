@@ -7,7 +7,8 @@ use laravel::foundation::ApplicationBuilder;
 use laravel::queue;
 use laravel::testing::prelude::*;
 use laravel_mqtt::{
-    ConnectionConfig, Message, Mqtt, MqttConfig, MqttServiceProvider, PublishMqttMessage, QoS,
+    ConnectionConfig, Message, Mqtt, MqttConfig, MqttServiceProvider, Protocol, PublishMqttMessage,
+    QoS,
 };
 
 fn configure() -> ApplicationBuilder {
@@ -512,4 +513,24 @@ async fn a_queued_message_expiry_counts_from_when_it_was_queued(
     mqtt.assert_not_published("expired");
 
     Ok(())
+}
+
+#[laravel::test]
+async fn the_protocol_comes_from_the_environment() {
+    for (value, expected) in [
+        ("5", Protocol::V5),
+        ("3.1.1", Protocol::V311),
+        ("v3.1.1", Protocol::V311),
+        ("311", Protocol::V311),
+    ] {
+        let config =
+            MqttConfig::from_env(&laravel::config::Env::from_iter([("MQTT_PROTOCOL", value)]));
+        assert_eq!(
+            config.connection(None).unwrap().1.protocol,
+            expected,
+            "MQTT_PROTOCOL={value}"
+        );
+    }
+
+    assert!("4".parse::<Protocol>().is_err());
 }

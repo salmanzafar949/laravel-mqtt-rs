@@ -16,7 +16,7 @@ use crate::connection::{Live, Outbound};
 use crate::job::PublishMqttMessage;
 use crate::publisher::Publisher;
 use crate::topic::{validate_filter, validate_topic};
-use crate::{Message, MqttConfig, QoS};
+use crate::{Message, MqttConfig, Protocol, QoS};
 
 /// Publish and subscribe to MQTT topics. Inject it with `Inject<Mqtt>`, or swap in
 /// [`Mqtt::fake()`] in tests.
@@ -361,13 +361,14 @@ impl PendingPublish {
     fn resolve(&self) -> Result<(String, Message)> {
         validate_topic(&self.topic)?;
 
-        let (name, qos, retain) = match &*self.mqtt.inner {
+        let (name, qos, retain, protocol) = match &*self.mqtt.inner {
             Inner::Real(config, _) => {
                 let (name, connection) = config.connection(self.connection.as_deref())?;
                 (
                     name.to_owned(),
                     self.qos.unwrap_or(connection.qos),
                     self.retain.unwrap_or(connection.retain),
+                    connection.protocol,
                 )
             }
             // Inside an application, the fake uses its MQTT configuration, so it applies the same
@@ -379,6 +380,7 @@ impl PendingPublish {
                         name.to_owned(),
                         self.qos.unwrap_or(connection.qos),
                         self.retain.unwrap_or(connection.retain),
+                        connection.protocol,
                     )
                 }
                 None => (
@@ -387,6 +389,7 @@ impl PendingPublish {
                         .unwrap_or_else(|| "default".to_owned()),
                     self.qos.unwrap_or_default(),
                     self.retain.unwrap_or(false),
+                    Protocol::V5,
                 ),
             },
         };
@@ -400,6 +403,7 @@ impl PendingPublish {
         message.response_topic = properties.response_topic;
         message.correlation_data = properties.correlation_data;
         message.expiry_seconds = properties.message_expiry_interval;
+        message.check_protocol(protocol, &name)?;
 
         Ok((name, message))
     }

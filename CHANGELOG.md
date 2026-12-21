@@ -3,6 +3,16 @@
 All notable changes to `laravel-mqtt-rs` are documented here. This project follows
 [Semantic Versioning](https://semver.org/); before 1.0, minor versions may break the API.
 
+## [0.6.0] - 2026-12-21
+
+### Added
+- **MQTT 3.1.1**, per connection: `MQTT_PROTOCOL=3.1.1`, or `protocol = Protocol::V311` for a
+  connection added in code (`5` stays the default). Publishing, queued publishing, subscribing,
+  `mqtt:subscribe`, notifications, Last Will, persistent sessions, TLS and the fake all work over
+  it. MQTT 5 message properties aren't available: a publish or notification that sets one on an
+  MQTT 3.1.1 connection fails with an error instead of losing it. The real-broker tests run over
+  both protocols.
+
 ## [0.5.0] - 2026-12-21
 
 Fixes from two more independent QA passes: an in-depth one on subscribing, and an end-user one

@@ -4,7 +4,7 @@ use bytes::Bytes;
 use laravel::{Error, Result};
 use serde::de::DeserializeOwned;
 
-use crate::QoS;
+use crate::{Protocol, QoS};
 
 /// An MQTT message: topic, payload and its MQTT 5 properties.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -87,6 +87,49 @@ impl Message {
             response_topic: properties.response_topic,
             correlation_data: properties.correlation_data,
             expiry_seconds: properties.message_expiry_interval,
+        }
+    }
+
+    /// MQTT 3.1.1 can't carry MQTT 5 properties: refuse to drop them silently.
+    pub(crate) fn check_protocol(&self, protocol: Protocol, connection: &str) -> Result<()> {
+        if protocol != Protocol::V311 {
+            return Ok(());
+        }
+
+        let used: Vec<&str> = [
+            (!self.user_properties.is_empty(), "user properties"),
+            (self.content_type.is_some(), "a content type"),
+            (self.response_topic.is_some(), "a response topic"),
+            (self.correlation_data.is_some(), "correlation data"),
+            (self.expiry_seconds.is_some(), "a message expiry"),
+        ]
+        .into_iter()
+        .filter_map(|(used, name)| used.then_some(name))
+        .collect();
+
+        if used.is_empty() {
+            return Ok(());
+        }
+
+        Err(Error::msg(format!(
+            "the MQTT message on `{}` has {}, which need MQTT 5, but the `{connection}` connection uses MQTT 3.1.1 (MQTT_PROTOCOL)",
+            crate::topic::shorten(&self.topic),
+            used.join(", ")
+        )))
+    }
+
+    /// A message received over MQTT 3.1.1, which carries no properties.
+    pub(crate) fn from_v311(publish: &rumqttc::Publish) -> Self {
+        Self {
+            topic: publish.topic.clone(),
+            payload: publish.payload.clone(),
+            qos: QoS::from_v311(publish.qos),
+            retain: publish.retain,
+            user_properties: Vec::new(),
+            content_type: None,
+            response_topic: None,
+            correlation_data: None,
+            expiry_seconds: None,
         }
     }
 }

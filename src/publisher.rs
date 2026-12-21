@@ -29,13 +29,11 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use laravel::{Error, Result};
-use rumqttc::Outgoing;
-use rumqttc::v5::mqttbytes::v5::{Packet, PubAckReason, PubCompReason, PubRecReason, Publish};
-use rumqttc::v5::{AsyncClient, Event, EventLoop};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot, watch};
 use tokio::time::Instant;
 
-use crate::connection::{Outbound, connection_failed, random_client_id, refused, rejected};
+use crate::connection::{Outbound, random_client_id, refused, rejected};
+use crate::wire::{self, Client, Events, Outcome, Role, WireEvent};
 use crate::{ConnectionConfig, QoS};
 
 /// Publishes a connection may have unacknowledged at once (the broker may allow fewer).
@@ -139,7 +137,7 @@ enum State {
 
 /// What a link's callers and its driver share.
 struct Shared {
-    client: AsyncClient,
+    client: Client,
     broker: String,
     timeout: Duration,
     tracker: Mutex<Tracker>,
@@ -200,7 +198,7 @@ impl Shared {
         }
 
         if !self.disconnecting.swap(true, Ordering::SeqCst) {
-            let _ = self.client.try_disconnect();
+            self.client.try_disconnect();
         }
     }
 }
@@ -216,11 +214,16 @@ struct Link {
 impl Link {
     fn open(config: &ConnectionConfig, broker: &str) -> Result<Arc<Self>> {
         config.validate()?;
-        let mut options = config.options(&random_client_id(), false)?;
-        options.set_outgoing_inflight_upper_limit(IN_FLIGHT);
 
         // Room for every permit, plus the DISCONNECT: queueing never has to wait.
-        let (client, events) = AsyncClient::new(options, QUEUE_CAPACITY + 8);
+        let (client, events) = wire::open(
+            config,
+            &random_client_id(),
+            Role::Publisher {
+                in_flight: IN_FLIGHT,
+            },
+            QUEUE_CAPACITY + 8,
+        )?;
         let (state_tx, state) = watch::channel(State::Connecting);
         let shared = Arc::new(Shared {
             client,
@@ -253,15 +256,7 @@ impl Link {
         };
 
         if let Some(max) = max_packet {
-            let mut packet = Publish::new(
-                topic.clone(),
-                message.qos.to_rumqttc(),
-                message.payload.clone(),
-                Some(message.properties.clone()),
-            );
-            // QoS 1 and 2 publishes carry a 2-byte packet id, counted only when it's set.
-            packet.pkid = 1;
-            let size = packet.size();
+            let size = wire::publish_size(message);
 
             if size > max as usize {
                 return Sent::Done(Err(refused(format!(
@@ -306,15 +301,7 @@ impl Link {
                 permit: Some(permit),
             });
 
-            let queued = self.shared.client.try_publish_with_properties(
-                topic.clone(),
-                message.qos.to_rumqttc(),
-                message.retain,
-                message.payload.clone(),
-                message.properties.clone(),
-            );
-
-            if queued.is_err() {
+            if !self.shared.client.try_publish(message) {
                 tracker.unsent.pop_back();
                 return Sent::Not(self.closed_reason());
             }
@@ -398,7 +385,7 @@ impl Drop for Link {
 /// Drive one link until it closes: hand out packet ids, settle acknowledgements, and then
 /// settle everything still waiting on it.
 async fn drive(
-    mut events: EventLoop,
+    mut events: Events,
     shared: Arc<Shared>,
     state: watch::Sender<State>,
     config: ConnectionConfig,
@@ -420,27 +407,30 @@ async fn drive(
 
         let event = match event {
             Ok(event) => event,
-            Err(error) => break connection_failed(&broker, &config, &error).to_string(),
+            Err(error) if error.is_requests_done() => {
+                break format!("the connection to the MQTT broker at {broker} was closed");
+            }
+            Err(error) => break error.describe(&broker, &config).to_string(),
         };
 
-        if matches!(event, Event::Incoming(_)) {
+        if event.is_incoming() {
             shared.heard();
         }
 
         match &event {
-            Event::Incoming(Packet::ConnAck(ack)) => {
-                let properties = ack.properties.as_ref();
-                window = properties
-                    .and_then(|properties| properties.receive_max)
-                    .unwrap_or(IN_FLIGHT)
-                    .clamp(1, IN_FLIGHT);
+            WireEvent::ConnAck {
+                max_packet,
+                receive_max,
+                ..
+            } => {
+                window = receive_max.unwrap_or(IN_FLIGHT).clamp(1, IN_FLIGHT);
                 shared.connected.store(true, Ordering::SeqCst);
                 let _ = state.send(State::Up {
-                    max_packet: properties.and_then(|properties| properties.max_packet_size),
+                    max_packet: *max_packet,
                 });
                 continue;
             }
-            Event::Outgoing(Outgoing::Disconnect) => {
+            WireEvent::SentDisconnect => {
                 break format!("the connection to the MQTT broker at {broker} was closed");
             }
             _ => {}
@@ -475,7 +465,7 @@ async fn drive(
     let mut tracker = lock(&shared.tracker);
     // Events rumqttc queued but we haven't seen: a publish it reported is one it handed to the
     // socket.
-    while let Some(event) = events.state.events.pop_front() {
+    for event in events.take_buffered() {
         tracker.apply(&event);
     }
     tracker.close(&reason);
@@ -498,9 +488,6 @@ struct Rejection {
     /// rumqttc holds back a publish for the same packet id, and never will release it.
     blocks_held_back: bool,
 }
-
-/// How the broker settled a publish: `Err((reason, detail))` when it rejected it.
-type Outcome = std::result::Result<(), (String, Option<String>)>;
 
 #[derive(Default)]
 struct Tracker {
@@ -525,60 +512,36 @@ impl Tracker {
     }
 
     /// Track what rumqttc reports; a rejection is returned for the driver to act on.
-    fn apply(&mut self, event: &Event) -> Option<Rejection> {
+    fn apply(&mut self, event: &WireEvent) -> Option<Rejection> {
         match event {
-            Event::Outgoing(Outgoing::Publish(pkid)) => self.sent(*pkid),
-            Event::Outgoing(Outgoing::AwaitAck(pkid)) => self.held_back(*pkid),
-            Event::Incoming(Packet::PubAck(ack)) => {
-                let outcome = match ack.reason {
-                    PubAckReason::Success | PubAckReason::NoMatchingSubscribers => Ok(()),
-                    reason => Err((
-                        format!("{reason:?}"),
-                        ack.properties
-                            .as_ref()
-                            .and_then(|properties| properties.reason_string.clone()),
-                    )),
-                };
-                let failed = outcome.is_err();
-                self.finish(ack.pkid, outcome);
+            WireEvent::Sent(pkid) => self.sent(*pkid),
+            WireEvent::AwaitAck(pkid) => self.held_back(*pkid),
+            WireEvent::PubAck { pkid, outcome } => {
+                self.finish(*pkid, outcome.clone());
 
-                if failed {
+                if outcome.is_err() {
                     return Some(Rejection {
                         leaked: false,
-                        blocks_held_back: self.holds_back(ack.pkid),
+                        blocks_held_back: self.holds_back(*pkid),
                     });
                 }
             }
-            Event::Incoming(Packet::PubRec(rec)) => match rec.reason {
-                PubRecReason::Success | PubRecReason::NoMatchingSubscribers => {
-                    self.received(rec.pkid);
-                }
-                reason => {
-                    self.finish(
-                        rec.pkid,
-                        Err((
-                            format!("{reason:?}"),
-                            rec.properties
-                                .as_ref()
-                                .and_then(|properties| properties.reason_string.clone()),
-                        )),
-                    );
+            WireEvent::PubRec { pkid, outcome } => {
+                if outcome.is_ok() {
+                    self.received(*pkid);
+                } else {
+                    self.finish(*pkid, outcome.clone());
 
                     return Some(Rejection {
                         leaked: true,
-                        blocks_held_back: self.holds_back(rec.pkid),
+                        blocks_held_back: self.holds_back(*pkid),
                     });
                 }
-            },
-            Event::Incoming(Packet::PubComp(comp)) => {
-                let outcome = match comp.reason {
-                    PubCompReason::Success => Ok(()),
-                    reason => Err((format!("{reason:?}"), None)),
-                };
-                let failed = outcome.is_err();
-                self.completed(comp.pkid, outcome);
+            }
+            WireEvent::PubComp { pkid, outcome } => {
+                self.completed(*pkid, outcome.clone());
 
-                if failed {
+                if outcome.is_err() {
                     return Some(Rejection {
                         leaked: true,
                         blocks_held_back: false,
@@ -829,18 +792,17 @@ mod tests {
 
     #[test]
     fn a_rejection_for_the_id_of_a_held_back_publish_is_reported_as_blocking() {
-        use rumqttc::v5::mqttbytes::v5::PubAck;
-
         let mut tracker = Tracker::default();
         let _a = waiter(&mut tracker, QoS::AtLeastOnce);
         let _b = waiter(&mut tracker, QoS::AtLeastOnce);
         tracker.sent(1);
         tracker.held_back(1);
 
-        let mut ack = PubAck::new(1, None);
-        ack.reason = PubAckReason::NotAuthorized;
         let rejection = tracker
-            .apply(&Event::Incoming(Packet::PubAck(ack)))
+            .apply(&WireEvent::PubAck {
+                pkid: 1,
+                outcome: Err(("NotAuthorized".into(), None)),
+            })
             .expect("a rejection");
 
         assert!(rejection.blocks_held_back);

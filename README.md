@@ -9,11 +9,11 @@
 [![MQTT 5](https://img.shields.io/badge/MQTT-5-660066.svg)](https://mqtt.org)
 [![License: MIT](https://img.shields.io/crates/l/laravel-mqtt-rs.svg)](LICENSE)
 
-MQTT 5 for [Laravel for Rust](https://laravel.com/rust): publish and subscribe, handle received
-messages as framework events, queue publishes, and test with a fake.
+MQTT 5 (and 3.1.1) for [Laravel for Rust](https://laravel.com/rust): publish and subscribe,
+handle received messages as framework events, queue publishes, and test with a fake.
 
 From the author of [`salmanzafar/laravel-mqtt`](https://github.com/salmanzafar949/MQTT-Laravel)
-for Laravel (PHP). Built on [`rumqttc`](https://github.com/bytebeamio/rumqtt)'s MQTT 5 client.
+for Laravel (PHP). Built on [`rumqttc`](https://github.com/bytebeamio/rumqtt).
 
 > **Beta.** Laravel for Rust is in beta and so is this crate. Expect breaking changes before 1.0.
 
@@ -23,6 +23,7 @@ for Laravel (PHP). Built on [`rumqttc`](https://github.com/bytebeamio/rumqtt)'s 
   and fails with the broker's reason code if it rejects it.
 - **MQTT 5 properties**: message expiry, user properties, content type, response topic and
   correlation data.
+- **MQTT 3.1.1** too, per connection, for brokers and devices that don't speak MQTT 5.
 - **Subscribe** from code (`mqtt.subscribe([...]).await`) or with `mqtt:subscribe`. Wildcards and
   shared subscriptions (`$share/<group>/<filter>`) are supported, and the subscriber reconnects
   with backoff.
@@ -297,6 +298,7 @@ In tests, `app.swap(Mqtt::fake())` records what notifications publish, and the f
 |---|---|---|
 | `MQTT_HOST` | `127.0.0.1` | |
 | `MQTT_PORT` | `1883`, or `8883` with TLS | |
+| `MQTT_PROTOCOL` | `5` | `5` or `3.1.1` ([MQTT 3.1.1](#mqtt-311)) |
 | `MQTT_USERNAME`, `MQTT_PASSWORD` | | |
 | `MQTT_CLIENT_ID` | random | For subscribers; publishes always use a random id |
 | `MQTT_TIMEOUT` | `10` | Seconds to wait for the broker, e.g. `0.5`. Must be more than 0 |
@@ -369,6 +371,31 @@ Connections added in code are checked at boot like the default one.
 mqtt.publish("line/1/state", "running").on("factory").await?;
 ```
 
+### MQTT 3.1.1
+
+For a broker or device that doesn't speak MQTT 5, set the connection's protocol:
+
+```ini
+MQTT_PROTOCOL=3.1.1
+```
+
+Or, for a connection added in code, `connection.protocol = Protocol::V311`. Everything else works
+the same way: publishing, queued publishing, subscribing, `mqtt:subscribe`, notifications, Last
+Will, persistent sessions, TLS and the fake. MQTT 3.1.1 clients and MQTT 5 clients on the same
+broker exchange messages as usual. What MQTT 3.1.1 can't do:
+
+- **Message properties.** User properties, a content type, a response topic, correlation data and
+  a message expiry need MQTT 5. A publish or notification that sets any of them on an MQTT 3.1.1
+  connection fails with an error, instead of quietly losing them. Received messages have none.
+- **Reason codes.** A broker can't refuse a publish in MQTT 3.1.1, so a QoS 1 or 2 publish that
+  returns `Ok` means the broker received it, not that it accepted it: Mosquitto, for one,
+  acknowledges a publish its ACL denies and then drops it. A refused subscription is reported
+  without a reason (`Failure`).
+- **Limits.** The broker doesn't announce a maximum packet size or how many messages it accepts
+  at once, so an oversized message isn't refused before it's sent (the broker drops the
+  connection instead), and `MQTT_SESSION_EXPIRY` doesn't apply: the broker decides how long a
+  persistent session lasts.
+
 ### Limitations
 
 - Mutual TLS needs a CA file (`MQTT_CERT_FILE`); a client certificate can't be combined with the
@@ -419,9 +446,9 @@ warnings, filter the `rumqttc` target in your logging configuration (for example
 ## Compared with `laravel-mqtt`
 
 [`laravel-mqtt`](https://crates.io/crates/laravel-mqtt) is another crate for Laravel for Rust,
-speaking MQTT 3.1.1. This one adds MQTT 5 properties and reason codes, Last Will, mutual TLS,
-framework events for received messages, queued publishing, subscribing from code, an
-`mqtt:publish` command and a fuller fake.
+speaking MQTT 3.1.1. This one speaks MQTT 5 as well as 3.1.1, and adds MQTT 5 properties and
+reason codes, Last Will, mutual TLS, framework events for received messages, queued publishing,
+subscribing from code, an `mqtt:publish` command and a fuller fake.
 
 ## Contributing
 

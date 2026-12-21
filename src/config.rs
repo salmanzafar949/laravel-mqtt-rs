@@ -9,7 +9,6 @@ use std::time::Duration;
 use laravel::config::Env;
 use laravel::{Error, Result};
 use rumqttc::Transport;
-use rumqttc::v5::MqttOptions;
 use rumqttc::v5::mqttbytes::v5::LastWill as WireLastWill;
 use serde::{Deserialize, Serialize};
 
@@ -66,6 +65,57 @@ impl QoS {
             rumqttc::v5::mqttbytes::QoS::AtLeastOnce => Self::AtLeastOnce,
             rumqttc::v5::mqttbytes::QoS::ExactlyOnce => Self::ExactlyOnce,
         }
+    }
+
+    pub(crate) fn to_v311(self) -> rumqttc::QoS {
+        match self {
+            Self::AtMostOnce => rumqttc::QoS::AtMostOnce,
+            Self::AtLeastOnce => rumqttc::QoS::AtLeastOnce,
+            Self::ExactlyOnce => rumqttc::QoS::ExactlyOnce,
+        }
+    }
+
+    pub(crate) fn from_v311(qos: rumqttc::QoS) -> Self {
+        match qos {
+            rumqttc::QoS::AtMostOnce => Self::AtMostOnce,
+            rumqttc::QoS::AtLeastOnce => Self::AtLeastOnce,
+            rumqttc::QoS::ExactlyOnce => Self::ExactlyOnce,
+        }
+    }
+}
+
+/// The MQTT protocol version a connection speaks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Protocol {
+    /// MQTT 5: reason codes, message properties, session expiry and flow control.
+    #[default]
+    V5,
+    /// MQTT 3.1.1, for brokers and devices that don't speak MQTT 5. Message properties aren't
+    /// available, and a broker can't say why it refuses a publish.
+    V311,
+}
+
+/// Parses `5` or `3.1.1` (also `5.0`, `v5`, `311` and `v3.1.1`), so `MQTT_PROTOCOL=4` stops the
+/// application from starting.
+impl FromStr for Protocol {
+    type Err = String;
+
+    fn from_str(value: &str) -> std::result::Result<Self, String> {
+        match value.trim().to_ascii_lowercase().trim_start_matches('v') {
+            "5" | "5.0" => Ok(Self::V5),
+            "3.1.1" | "311" => Ok(Self::V311),
+            other => Err(format!("expected 5 or 3.1.1, got `{other}`")),
+        }
+    }
+}
+
+impl fmt::Display for Protocol {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::V5 => "MQTT 5",
+            Self::V311 => "MQTT 3.1.1",
+        })
     }
 }
 
@@ -212,6 +262,8 @@ impl LastWill {
 pub struct ConnectionConfig {
     /// Host name or IP address (`MQTT_HOST`).
     pub host: String,
+    /// The protocol version (`MQTT_PROTOCOL`: `5`, the default, or `3.1.1`).
+    pub protocol: Protocol,
     /// Port (`MQTT_PORT`, default 1883, or 8883 with TLS).
     pub port: u16,
     /// Client id for subscribers (`MQTT_CLIENT_ID`). Publishes always use a random one.
@@ -249,6 +301,7 @@ impl ConnectionConfig {
     pub fn new(host: impl Into<String>) -> Self {
         Self {
             host: host.into(),
+            protocol: Protocol::V5,
             port: 1883,
             client_id: None,
             username: None,
@@ -296,6 +349,7 @@ impl ConnectionConfig {
             });
 
         Self {
+            protocol: env.get("MQTT_PROTOCOL").unwrap_or_default(),
             port: env
                 .get("MQTT_PORT")
                 .unwrap_or(if tls { 8883 } else { 1883 }),
@@ -378,20 +432,76 @@ impl ConnectionConfig {
     ///
     /// Publishes are short-lived: a clean session, no Last Will. Subscribers get the Last Will,
     /// and a persistent session only with a fixed client id.
-    pub(crate) fn options(&self, client_id: &str, subscriber: bool) -> Result<MqttOptions> {
-        let mut options = MqttOptions::new(client_id, &self.host, self.port);
+    /// Network settings both protocol versions share.
+    fn network_options(&self) -> rumqttc::NetworkOptions {
+        let mut network = rumqttc::NetworkOptions::new();
+        // Without TCP_NODELAY, Nagle's algorithm holds small packets back while earlier ones
+        // await a TCP ack, which stalls a mix of QoS 0 and QoS 1/2 publishes.
+        network.set_tcp_nodelay(true);
+        // Whole seconds only; round up so our own (exact) timeout fires first.
+        network.set_connection_timeout(self.connect_timeout_secs());
+        network
+    }
+
+    fn connect_timeout_secs(&self) -> u64 {
+        self.timeout.as_secs_f64().ceil().max(1.0) as u64
+    }
+
+    fn is_persistent(&self, subscriber: bool) -> bool {
+        subscriber && !self.clean_session && self.client_id.is_some()
+    }
+
+    /// rumqttc options for an MQTT 3.1.1 connection, and its network settings (which rumqttc
+    /// keeps on the event loop).
+    pub(crate) fn options_v311(
+        &self,
+        client_id: &str,
+        subscriber: bool,
+    ) -> Result<(rumqttc::MqttOptions, rumqttc::NetworkOptions)> {
+        let mut options = rumqttc::MqttOptions::new(client_id, &self.host, self.port);
+
+        options.set_keep_alive(self.keep_alive.max(MIN_KEEP_ALIVE));
+        options.set_max_packet_size(MAX_PACKET_SIZE as usize, MAX_PACKET_SIZE as usize);
+        options.set_inflight(OUTGOING_INFLIGHT);
+        options.set_manual_acks(subscriber);
+        // The session lasts until the broker expires it; MQTT 3.1.1 can't say how long.
+        options.set_clean_session(!self.is_persistent(subscriber));
+
+        if let Some(username) = &self.username {
+            options.set_credentials(username, self.password.clone().unwrap_or_default());
+        }
+
+        if subscriber && let Some(will) = &self.last_will {
+            options.set_last_will(rumqttc::LastWill::new(
+                &will.topic,
+                will.message.clone(),
+                will.qos.to_v311(),
+                will.retain,
+            ));
+        }
+
+        if self.tls {
+            options.set_transport(self.transport()?);
+        }
+
+        Ok((options, self.network_options()))
+    }
+
+    /// rumqttc options for an MQTT 5 connection.
+    pub(crate) fn options_v5(
+        &self,
+        client_id: &str,
+        subscriber: bool,
+    ) -> Result<rumqttc::v5::MqttOptions> {
+        let mut options = rumqttc::v5::MqttOptions::new(client_id, &self.host, self.port);
 
         // Validated at boot; clamp anyway so a connection built in code can't panic in rumqttc.
         options.set_keep_alive(self.keep_alive.max(MIN_KEEP_ALIVE));
         // rumqttc accepts only 10 KB packets by default; allow anything MQTT can carry.
         options.set_max_packet_size(Some(MAX_PACKET_SIZE));
         // Whole seconds only; round up so our own (exact) timeout fires first.
-        options.set_connection_timeout(self.timeout.as_secs_f64().ceil().max(1.0) as u64);
-        // Without TCP_NODELAY, Nagle's algorithm holds small packets back while earlier ones
-        // await a TCP ack, which stalls a mix of QoS 0 and QoS 1/2 publishes.
-        let mut network = rumqttc::NetworkOptions::new();
-        network.set_tcp_nodelay(true);
-        options.set_network_options(network);
+        options.set_connection_timeout(self.connect_timeout_secs());
+        options.set_network_options(self.network_options());
         // rumqttc sizes its in-flight table for 65,535 messages (~13 MB) unless told otherwise.
         options.set_outgoing_inflight_upper_limit(OUTGOING_INFLIGHT);
         // Subscribers acknowledge a message once the application is done with it.
@@ -406,7 +516,7 @@ impl ConnectionConfig {
             options.set_credentials(username, self.password.clone().unwrap_or_default());
         }
 
-        let persistent = subscriber && !self.clean_session && self.client_id.is_some();
+        let persistent = self.is_persistent(subscriber);
         options.set_clean_start(!persistent);
         options.set_session_expiry_interval(persistent.then_some(self.session_expiry));
 
@@ -457,6 +567,7 @@ impl fmt::Debug for ConnectionConfig {
         f.debug_struct("ConnectionConfig")
             .field("host", &self.host)
             .field("port", &self.port)
+            .field("protocol", &self.protocol)
             .field("client_id", &self.client_id)
             .field("username", &self.username)
             .field("password", &self.password.as_ref().map(|_| "******"))

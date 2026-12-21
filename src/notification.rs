@@ -169,8 +169,18 @@ impl MqttChannel {
             QoS::try_from(level)?;
         }
 
-        if let (Some(name), Some(config)) = (&message.connection, crate::mqtt::app_config()) {
-            config.connection(Some(name))?;
+        if let Some(config) = crate::mqtt::app_config() {
+            let (name, connection) = config.connection(message.connection.as_deref())?;
+
+            let mqtt5 = !message.user_properties.is_empty()
+                || message.content_type.is_some()
+                || message.expiry_seconds.is_some();
+
+            if mqtt5 && connection.protocol == crate::Protocol::V311 {
+                return Err(laravel::Error::msg(format!(
+                    "the MQTT notification has MQTT 5 properties (a content type, user properties or an expiry), but the `{name}` connection uses MQTT 3.1.1 (MQTT_PROTOCOL)"
+                )));
+            }
         }
 
         Ok(())

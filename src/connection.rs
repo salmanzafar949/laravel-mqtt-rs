@@ -8,15 +8,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use laravel::{Error, Result};
-use rumqttc::Outgoing;
-use rumqttc::v5::mqttbytes::v5::{
-    ConnAckProperties, DisconnectReasonCode, Filter, Packet, Publish, PublishProperties, Subscribe,
-    SubscribeReasonCode,
-};
-use rumqttc::v5::{AsyncClient, ConnectionError, Event, EventLoop, StateError};
+use rumqttc::v5::mqttbytes::v5::PublishProperties;
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
+use crate::wire::{self, Client, Events, Received, Role, WireError, WireEvent};
 use crate::{ConnectionConfig, Message, QoS};
 
 /// How many requests may wait in rumqttc's channel.
@@ -42,45 +38,6 @@ pub(crate) struct Outbound {
     pub qos: QoS,
     pub retain: bool,
     pub properties: PublishProperties,
-}
-
-/// A connection error, worded the same way whichever timeout fired first.
-pub(crate) fn connection_failed(
-    broker: &str,
-    config: &ConnectionConfig,
-    error: &ConnectionError,
-) -> Error {
-    match error {
-        ConnectionError::Timeout(_) => Error::msg(format!(
-            "the MQTT broker at {broker} didn't respond within {:?}",
-            config.timeout
-        )),
-        ConnectionError::ConnectionRefused(code) => Error::msg(format!(
-            "the MQTT broker at {broker} refused the connection: {code:?}"
-        )),
-        ConnectionError::MqttState(StateError::ServerDisconnect {
-            reason_code,
-            reason_string,
-        }) => {
-            let detail = reason_string
-                .as_ref()
-                .map(|detail| format!(" ({detail})"))
-                .unwrap_or_default();
-            Error::msg(format!(
-                "the MQTT broker at {broker} closed the connection: {reason_code:?}{detail}"
-            ))
-        }
-        ConnectionError::Io(error)
-        | ConnectionError::MqttState(
-            StateError::Io(error)
-            | StateError::Deserialization(rumqttc::v5::mqttbytes::Error::Io(error)),
-        ) => Error::msg(format!(
-            "the connection to the MQTT broker at {broker} failed: {error}"
-        )),
-        error => Error::msg(format!(
-            "the connection to the MQTT broker at {broker} failed: {error}"
-        )),
-    }
 }
 
 pub(crate) fn rejected(topic: &str, reason: String, detail: Option<String>) -> Error {
@@ -123,12 +80,12 @@ pub(crate) fn refused(message: String) -> Error {
 /// one, or disconnects. A message being handled when the process dies is redelivered (with a
 /// persistent session) instead of lost.
 pub(crate) struct Live {
-    client: AsyncClient,
+    client: Client,
     deliveries: mpsc::UnboundedReceiver<Delivery>,
     shared: Arc<Shared>,
     persistent: bool,
     /// The message handed out last, and the connection it came on.
-    unacked: Option<(Publish, u64)>,
+    unacked: Option<(Received, u64)>,
     driver: JoinHandle<()>,
     host: String,
 }
@@ -146,7 +103,7 @@ const CLOSE_WAIT: Duration = Duration::from_secs(2);
 
 enum Delivery {
     /// A message, and the connection (generation) it arrived on.
-    Message(Box<Publish>, u64),
+    Message(Box<Received>, u64),
     /// The subscription can't continue.
     Failed(Error),
 }
@@ -175,19 +132,14 @@ impl Live {
 
         let client_id = config.client_id.clone().unwrap_or_else(random_client_id);
         let persistent = !config.clean_session && config.client_id.is_some();
-        let options = config.options(&client_id, true)?;
-        let (client, mut events) = AsyncClient::new(options, CHANNEL_CAPACITY);
-        let filters: Vec<Filter> = filters
-            .iter()
-            .map(|filter| Filter::new(filter.clone(), qos.to_rumqttc()))
-            .collect();
+        let (client, mut events) =
+            wire::open(config, &client_id, Role::Subscriber, CHANNEL_CAPACITY)?;
+        let filters = filters.to_vec();
 
-        client
-            .try_subscribe_many(filters.clone())
-            .map_err(|error| Error::msg(format!("couldn't queue the MQTT subscribe: {error}")))?;
+        client.try_subscribe(&filters, qos)?;
 
         if persistent {
-            expect_releases(&mut events);
+            events.expect_releases();
         }
 
         let host = format!("{}:{}", config.host, config.port);
@@ -207,6 +159,7 @@ impl Live {
                 events,
                 client: client.clone(),
                 filters,
+                qos,
                 host: host.clone(),
                 config: config.clone(),
                 persistent,
@@ -251,14 +204,14 @@ impl Live {
 
         loop {
             match self.deliveries.recv().await {
-                Some(Delivery::Message(publish, generation)) => {
-                    let qos0 = publish.qos == rumqttc::v5::mqttbytes::QoS::AtMostOnce;
+                Some(Delivery::Message(received, generation)) => {
+                    let qos0 = received.qos() == QoS::AtMostOnce;
 
                     if qos0 {
                         self.shared.queued_qos0.fetch_sub(1, Ordering::SeqCst);
                         self.shared
                             .queued_qos0_bytes
-                            .fetch_sub(publish.payload.len(), Ordering::SeqCst);
+                            .fetch_sub(received.payload_len(), Ordering::SeqCst);
                     }
 
                     // It arrived on a connection that has since dropped, unacknowledged: a
@@ -267,7 +220,7 @@ impl Live {
                         continue;
                     }
 
-                    return Ok(self.hand_out(*publish, generation));
+                    return Ok(self.hand_out(*received, generation));
                 }
                 Some(Delivery::Failed(error)) => return Err(error),
                 None => {
@@ -284,12 +237,12 @@ impl Live {
         self.shared.generation.load(Ordering::SeqCst)
     }
 
-    /// Remember `publish` to acknowledge later (QoS 0 needs no acknowledgement).
-    fn hand_out(&mut self, publish: Publish, generation: u64) -> Message {
-        let message = Message::from_publish(&publish);
+    /// Remember `received` to acknowledge later (QoS 0 needs no acknowledgement).
+    fn hand_out(&mut self, received: Received, generation: u64) -> Message {
+        let message = received.message();
 
-        if publish.qos != rumqttc::v5::mqttbytes::QoS::AtMostOnce {
-            self.unacked = Some((publish, generation));
+        if received.qos() != QoS::AtMostOnce {
+            self.unacked = Some((received, generation));
         }
 
         message
@@ -302,7 +255,7 @@ impl Live {
 
     /// Acknowledge the message handed out last, if any.
     async fn ack(&mut self) {
-        let Some((publish, generation)) = self.unacked.take() else {
+        let Some((received, generation)) = self.unacked.take() else {
             return;
         };
 
@@ -312,7 +265,7 @@ impl Live {
             return;
         }
 
-        if let Err(error) = self.client.ack(&publish).await {
+        if let Err(error) = self.client.ack(&received).await {
             tracing::warn!(broker = %self.host, %error, "couldn't acknowledge an MQTT message");
         }
     }
@@ -326,7 +279,7 @@ impl Live {
         // Queued behind the acknowledgement, so it goes out first.
         let queued = tokio::time::timeout(Duration::from_secs(1), self.client.disconnect()).await;
 
-        if !matches!(queued, Ok(Ok(()))) {
+        if !matches!(queued, Ok(true)) {
             self.driver.abort();
             return;
         }
@@ -348,33 +301,11 @@ impl Drop for Live {
     }
 }
 
-/// Mark every packet id as a QoS 2 message we received, so a PUBREL the broker resends for a
-/// message from an earlier connection (or process) gets its PUBCOMP. rumqttc otherwise treats
-/// it as a protocol error and drops the connection, every time, which breaks a persistent QoS 2
-/// session for good. rumqttc forgets these on every reconnect, so this runs before each one.
-fn expect_releases(events: &mut EventLoop) {
-    for pkid in 1..=u16::MAX {
-        let mut publish = Publish::new(
-            "$",
-            rumqttc::v5::mqttbytes::QoS::ExactlyOnce,
-            Bytes::new(),
-            None,
-        );
-        publish.pkid = pkid;
-
-        // With manual acknowledgements this only records the packet id (and an event, dropped
-        // here).
-        let _ = events
-            .state
-            .handle_incoming_packet(Packet::Publish(publish));
-        events.state.events.pop_back();
-    }
-}
-
 struct Driver {
-    events: EventLoop,
-    client: AsyncClient,
-    filters: Vec<Filter>,
+    events: Events,
+    client: Client,
+    filters: Vec<String>,
+    qos: QoS,
     host: String,
     config: ConnectionConfig,
     persistent: bool,
@@ -406,8 +337,7 @@ impl Driver {
 
                     // The first connection fails the subscribe instead of retrying.
                     if let Some(ready) = ready.take() {
-                        let _ =
-                            ready.send(Err(connection_failed(&self.host, &self.config, &error)));
+                        let _ = ready.send(Err(error.describe(&self.host, &self.config)));
                         return;
                     }
 
@@ -424,7 +354,7 @@ impl Driver {
                     awaiting_suback = false;
 
                     if self.persistent {
-                        expect_releases(&mut self.events);
+                        self.events.expect_releases();
                     }
 
                     tokio::select! {
@@ -442,24 +372,24 @@ impl Driver {
             };
 
             let next = match event {
-                Event::Incoming(Packet::ConnAck(ack)) => {
+                WireEvent::ConnAck {
+                    session_present,
+                    max_packet,
+                    ..
+                } => {
                     self.shared.connected.store(true, Ordering::SeqCst);
                     connected_at = Some(Instant::now());
 
-                    if let Err(error) = self.check_size(ack.properties.as_ref()) {
+                    if let Err(error) = self.check_size(max_packet) {
                         self.fail(&mut ready, error)
                     } else if ready.is_none() {
                         tracing::info!(broker = %self.host, "reconnected to the MQTT broker");
 
-                        if !ack.session_present {
+                        if !session_present {
                             awaiting_suback = true;
 
-                            if let Err(error) = self.client.try_subscribe_many(self.filters.clone())
-                            {
-                                self.fail(
-                                    &mut ready,
-                                    Error::msg(format!("couldn't resubscribe: {error}")),
-                                )
+                            if let Err(error) = self.client.try_subscribe(&self.filters, self.qos) {
+                                self.fail(&mut ready, error)
                             } else {
                                 Next::Continue
                             }
@@ -470,10 +400,10 @@ impl Driver {
                         Next::Continue
                     }
                 }
-                Event::Incoming(Packet::SubAck(ack)) if awaiting_suback => {
+                WireEvent::SubAck(codes) if awaiting_suback => {
                     awaiting_suback = false;
 
-                    match self.check_suback(&ack.return_codes, ready.is_none()) {
+                    match self.check_suback(&codes, ready.is_none()) {
                         Ok(()) => {
                             if let Some(ready) = ready.take() {
                                 let _ = ready.send(Ok(()));
@@ -483,10 +413,8 @@ impl Driver {
                         Err(error) => self.fail(&mut ready, error),
                     }
                 }
-                Event::Incoming(Packet::Publish(publish)) => {
-                    self.forward(publish, &mut overflowing)
-                }
-                Event::Outgoing(Outgoing::Disconnect) => {
+                WireEvent::Publish(received) => self.forward(received, &mut overflowing),
+                WireEvent::SentDisconnect => {
                     self.close().await;
                     Next::Stop
                 }
@@ -500,12 +428,13 @@ impl Driver {
     }
 
     /// Hand a message to the subscription. QoS 0 messages beyond the buffer are dropped.
-    fn forward(&self, publish: Publish, overflowing: &mut bool) -> Next {
-        if publish.qos == rumqttc::v5::mqttbytes::QoS::AtMostOnce {
+    fn forward(&self, received: Received, overflowing: &mut bool) -> Next {
+        if received.qos() == QoS::AtMostOnce {
+            let size = received.payload_len();
             let count = self.shared.queued_qos0.load(Ordering::SeqCst);
             let bytes = self.shared.queued_qos0_bytes.load(Ordering::SeqCst);
 
-            if count >= QOS0_BUFFER || bytes + publish.payload.len() > QOS0_BUFFER_BYTES {
+            if count >= QOS0_BUFFER || bytes + size > QOS0_BUFFER_BYTES {
                 if !*overflowing {
                     *overflowing = true;
                     tracing::warn!(broker = %self.host, "QoS 0 MQTT messages are arriving faster than they're handled; dropping them until the backlog halves");
@@ -521,14 +450,14 @@ impl Driver {
             self.shared.queued_qos0.fetch_add(1, Ordering::SeqCst);
             self.shared
                 .queued_qos0_bytes
-                .fetch_add(publish.payload.len(), Ordering::SeqCst);
+                .fetch_add(size, Ordering::SeqCst);
         }
 
         let generation = self.shared.generation.load(Ordering::SeqCst);
 
         match self
             .deliveries
-            .send(Delivery::Message(Box::new(publish), generation))
+            .send(Delivery::Message(Box::new(received), generation))
         {
             Ok(()) => Next::Continue,
             // The subscription is gone.
@@ -541,9 +470,9 @@ impl Driver {
     fn forward_leftovers(&mut self) {
         let mut overflowing = false;
 
-        while let Some(event) = self.events.state.events.pop_front() {
-            if let Event::Incoming(Packet::Publish(publish)) = event {
-                self.forward(publish, &mut overflowing);
+        for event in self.events.take_buffered() {
+            if let WireEvent::Publish(received) = event {
+                self.forward(received, &mut overflowing);
             }
         }
     }
@@ -558,7 +487,7 @@ impl Driver {
             None => {
                 let _ = self.deliveries.send(Delivery::Failed(error));
                 self.shared.stopping.store(true, Ordering::SeqCst);
-                let _ = self.client.try_disconnect();
+                self.client.try_disconnect();
                 Next::Continue
             }
         }
@@ -566,14 +495,12 @@ impl Driver {
 
     /// The SUBSCRIBE must fit the broker's maximum packet size; rumqttc would otherwise fail
     /// to encode it and drop the connection.
-    fn check_size(&self, properties: Option<&ConnAckProperties>) -> Result<()> {
-        let Some(max) = properties.and_then(|properties| properties.max_packet_size) else {
+    fn check_size(&self, max_packet: Option<u32>) -> Result<()> {
+        let Some(max) = max_packet else {
             return Ok(());
         };
 
-        let mut packet = Subscribe::new_many(self.filters.clone(), None);
-        packet.pkid = 1;
-        let size = packet.size();
+        let size = wire::subscribe_size(&self.filters, self.qos);
 
         if size > max as usize {
             return Err(Error::msg(format!(
@@ -585,7 +512,11 @@ impl Driver {
         Ok(())
     }
 
-    fn check_suback(&self, codes: &[SubscribeReasonCode], resubscribing: bool) -> Result<()> {
+    fn check_suback(
+        &self,
+        codes: &[std::result::Result<(), String>],
+        resubscribing: bool,
+    ) -> Result<()> {
         let when = if resubscribing {
             " after reconnecting"
         } else {
@@ -602,10 +533,10 @@ impl Driver {
         }
 
         for (filter, code) in self.filters.iter().zip(codes) {
-            if !matches!(code, SubscribeReasonCode::Success(_)) {
+            if let Err(code) = code {
                 return Err(Error::msg(format!(
-                    "the MQTT broker rejected the subscription to `{}`{when}: {code:?}",
-                    crate::topic::shorten(&filter.path)
+                    "the MQTT broker rejected the subscription to `{}`{when}: {code}",
+                    crate::topic::shorten(filter)
                 )));
             }
         }
@@ -626,24 +557,9 @@ impl Driver {
     /// Say why the broker keeps dropping us, when we can tell: it took the session over for
     /// another client, or the connection was closed right after it came back while a fixed
     /// client id is in use.
-    fn explain(&self, error: &ConnectionError, connected_at: Option<Instant>) {
-        let taken_over = matches!(
-            error,
-            ConnectionError::MqttState(StateError::ServerDisconnect {
-                reason_code: DisconnectReasonCode::SessionTakenOver,
-                ..
-            })
-        );
-        let closed = matches!(
-            error,
-            ConnectionError::Io(_)
-                | ConnectionError::MqttState(
-                    StateError::Io(_)
-                        | StateError::ConnectionAborted
-                        | StateError::Deserialization(rumqttc::v5::mqttbytes::Error::Io(_))
-                )
-        );
-        let flapping = closed
+    fn explain(&self, error: &WireError, connected_at: Option<Instant>) {
+        let taken_over = error.is_taken_over();
+        let flapping = error.is_dropped()
             && self.config.client_id.is_some()
             && connected_at.is_some_and(|at| at.elapsed() < Duration::from_secs(5));
 
