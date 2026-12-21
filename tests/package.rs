@@ -465,3 +465,51 @@ async fn failing_assertions_show_what_happened(app: Application) -> laravel::Res
     subscription.disconnect().await;
     Ok(())
 }
+
+fn create_with_sync_queue() -> Application {
+    configure()
+        .with_envs([("QUEUE_CONNECTION", "sync")])
+        .create()
+}
+
+fn unix_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+fn queued(topic: &str, expiry_seconds: u32, queued_seconds_ago: u64) -> PublishMqttMessage {
+    PublishMqttMessage {
+        connection: None,
+        topic: topic.into(),
+        payload: b"x".to_vec(),
+        qos: 1,
+        retain: false,
+        user_properties: Vec::new(),
+        content_type: None,
+        response_topic: None,
+        correlation_data: None,
+        expiry_seconds: Some(expiry_seconds),
+        queued_at: Some(unix_seconds() - queued_seconds_ago),
+    }
+}
+
+#[laravel::test(app = create_with_sync_queue)]
+async fn a_queued_message_expiry_counts_from_when_it_was_queued(
+    app: Application,
+) -> laravel::Result<()> {
+    let mqtt = app.swap(Mqtt::fake());
+
+    queued("still/fresh", 300, 100).dispatch().await?;
+    queued("expired", 5, 100).dispatch().await?;
+
+    mqtt.assert_published_where("still/fresh", |message| {
+        message
+            .expiry_seconds
+            .is_some_and(|left| (199..=200).contains(&left))
+    });
+    mqtt.assert_not_published("expired");
+
+    Ok(())
+}

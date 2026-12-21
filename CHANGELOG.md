@@ -38,6 +38,9 @@ now stop the boot, and some error messages are worded differently.
 - A notification for an unknown connection fails when it's sent or queued, not on the worker.
 
 ### Changed
+- A queued publish's message expiry counts from when it was queued: the worker publishes it
+  with the time that's left, or drops it once it has run out. `PublishMqttMessage` has a new
+  `queued_at` field (jobs queued by older versions keep their full expiry).
 - Port 0, an empty host and a keep-alive over 65,535 seconds stop the boot. Validation errors
   name both the `ConnectionConfig` field and the environment variable.
 - Subscribers tell the broker to send at most 64 unacknowledged messages at once, and hold up to
@@ -46,7 +49,8 @@ now stop the boot, and some error messages are worded differently.
 - Fake assertions show the expected payload, and the subscriptions made.
 - Error messages for connections are worded consistently.
 - The docs.rs front page has a quick start, and `PublishMqttMessage`'s fields are documented.
-- README: the import name, what's missing without the provider, the `mqtt:subscribe` options,
+- README: the import name, what's missing without the provider, the `mqtt:publish` and
+  `mqtt:subscribe` options,
   response topic and correlation data, queue workers and `APP_KEY`, connections in code,
   logging, persistent sessions keeping their old subscriptions, and at-least-once delivery.
 

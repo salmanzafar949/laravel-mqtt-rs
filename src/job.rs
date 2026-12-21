@@ -32,8 +32,11 @@ pub struct PublishMqttMessage {
     pub response_topic: Option<String>,
     /// MQTT 5 correlation data.
     pub correlation_data: Option<Vec<u8>>,
-    /// MQTT 5 message expiry, in seconds, fixed when the message was queued.
+    /// MQTT 5 message expiry, in seconds, counted from `queued_at`.
     pub expiry_seconds: Option<u32>,
+    /// When the message was queued, in seconds since the Unix epoch. A message with an expiry
+    /// is published with what's left of it, or not at all once it has run out.
+    pub queued_at: Option<u64>,
 }
 
 impl PublishMqttMessage {
@@ -49,6 +52,7 @@ impl PublishMqttMessage {
             response_topic: message.response_topic.clone(),
             correlation_data: message.correlation_data.as_ref().map(|data| data.to_vec()),
             expiry_seconds: message.expiry_seconds,
+            queued_at: Some(unix_seconds()),
         }
     }
 }
@@ -56,6 +60,24 @@ impl PublishMqttMessage {
 #[job(tries = 5, backoff = [5.seconds(), 30.seconds(), 2.minutes()])]
 impl PublishMqttMessage {
     async fn handle(self, mqtt: Inject<Mqtt>, attempt: &Attempt) -> Result<()> {
+        // The expiry counts from when the message was queued.
+        let expires_in = match self.expiry_seconds {
+            Some(seconds) => {
+                let waited = self
+                    .queued_at
+                    .map_or(0, |queued_at| unix_seconds().saturating_sub(queued_at));
+                let left = u64::from(seconds).saturating_sub(waited);
+
+                if left == 0 {
+                    tracing::info!(topic = %self.topic, "the queued MQTT message expired before it could be published");
+                    return Ok(());
+                }
+
+                Some(std::time::Duration::from_secs(left))
+            }
+            None => None,
+        };
+
         let mut publish = mqtt
             .publish(self.topic, self.payload)
             .qos(QoS::try_from(self.qos)?)
@@ -81,8 +103,8 @@ impl PublishMqttMessage {
             publish = publish.correlation_data(data);
         }
 
-        if let Some(seconds) = self.expiry_seconds {
-            publish = publish.expires_in(std::time::Duration::from_secs(u64::from(seconds)));
+        if let Some(left) = expires_in {
+            publish = publish.expires_in(left);
         }
 
         match publish.await {
@@ -93,4 +115,10 @@ impl PublishMqttMessage {
             result => result,
         }
     }
+}
+
+fn unix_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
 }

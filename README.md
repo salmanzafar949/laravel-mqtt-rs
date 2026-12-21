@@ -134,8 +134,18 @@ rejects (a reason code such as `NotAuthorized`), or that's larger than the broke
 at once, since sending it again wouldn't help. Binary payloads are supported.
 
 The topic, the QoS and the connection name are checked when you call `.queue()`; the broker's
-size limit is only known to the worker. A message expiry counts from when the message was queued,
-not from each attempt.
+size limit is only known to the worker. A message expiry counts from when the message was queued:
+the worker publishes it with the time that's left, or not at all if it has run out.
+
+### From the command line
+
+```shell
+laravel mqtt:publish lights/hall on --qos 1 --retain
+```
+
+`mqtt:publish <topic> <message>` takes `--qos 0|1|2` (default `MQTT_QOS`), `--retain` or
+`--no-retain` (default `MQTT_RETAIN`) and `--connection <name>`. It waits for the broker's
+acknowledgement and exits with status 1 if the publish fails.
 
 ## Subscribing
 
@@ -161,7 +171,7 @@ pub async fn record_temperature(event: Event<MqttMessageReceived>) -> laravel::R
     }
 
     // `tracing` is the framework's logger: `cargo add tracing`.
-    let Some(celsius) = event.text().ok().and_then(|text| text.parse::<f64>().ok()) else {
+    let Some(celsius) = event.text().and_then(|text| text.parse::<f64>().ok()) else {
         // Log bad input instead of returning an error: see "Delivery guarantees" below.
         tracing::warn!(topic = %event.topic, "not a temperature");
         return Ok(());
@@ -221,7 +231,8 @@ subscription.disconnect().await;
 ```
 
 The connection is looked after in the background: it stays alive while you handle a message,
-reconnects on its own when it drops (with backoff from 1 up to 30 seconds), and subscribes again
+reconnects on its own when it drops (with backoff from 1 up to 30 seconds, starting again from 1
+once a connection has stayed up for 10 seconds), and subscribes again
 when the broker didn't keep the session. If the broker refuses that new subscription, `recv`
 returns the error. Each message is acknowledged when you call `recv` for the next one (or
 `disconnect`), so a message you were still handling when the process died is delivered again to
