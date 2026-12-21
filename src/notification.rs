@@ -169,6 +169,10 @@ impl MqttChannel {
             QoS::try_from(level)?;
         }
 
+        if let (Some(name), Some(config)) = (&message.connection, crate::mqtt::app_config()) {
+            config.connection(Some(name))?;
+        }
+
         Ok(())
     }
 }

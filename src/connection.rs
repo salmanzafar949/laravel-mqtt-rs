@@ -73,7 +73,9 @@ pub(crate) fn connection_failed(
         ) => Error::msg(format!(
             "the connection to the MQTT broker at {broker} failed: {error}"
         )),
-        error => Error::msg(format!("MQTT connection to {broker} failed: {error}")),
+        error => Error::msg(format!(
+            "the connection to the MQTT broker at {broker} failed: {error}"
+        )),
     }
 }
 
@@ -82,9 +84,26 @@ pub(crate) fn rejected(topic: &str, reason: String, detail: Option<String>) -> E
         .map(|detail| format!(" ({detail})"))
         .unwrap_or_default();
 
-    Error::msg(format!(
+    refused(format!(
         "the MQTT broker rejected the message on `{topic}`: {reason}{detail}"
     ))
+}
+
+/// A message the broker won't take (it rejected it, or it's too large): sending it again won't
+/// help, so the queued publish fails for good instead of retrying.
+#[derive(Debug)]
+pub(crate) struct Refused(String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+pub(crate) fn refused(message: String) -> Error {
+    Error::new(500, Refused(message))
 }
 
 /// Send DISCONNECT and flush it, giving up quietly after a second: the work is already done.
@@ -215,7 +234,7 @@ impl Live {
                     return Ok(self.hand_out(publish));
                 }
                 Ok(Event::Incoming(Packet::ConnAck(ack))) => {
-                    tracing::warn!(broker = %self.host, "reconnected to the MQTT broker");
+                    tracing::info!(broker = %self.host, "reconnected to the MQTT broker");
                     self.reconnected_at = Some(Instant::now());
 
                     if !ack.session_present {
@@ -294,5 +313,21 @@ impl Live {
     pub(crate) async fn disconnect(mut self) {
         self.ack().await;
         disconnect(&self.client, &mut self.events).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_rejected_message_is_marked_as_refused() {
+        let error = rejected("t", "NotAuthorized".into(), Some("denied".into()));
+
+        assert!(error.is::<Refused>());
+        assert_eq!(
+            error.to_string(),
+            "the MQTT broker rejected the message on `t`: NotAuthorized (denied)"
+        );
     }
 }

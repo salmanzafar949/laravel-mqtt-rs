@@ -172,7 +172,7 @@ pub async fn subscribe(
                 };
 
                 // Silenced by the console's global `--quiet`.
-                console.line(format!("[{}] {}", message.topic, String::from_utf8_lossy(&message.payload)));
+                console.line(format!("[{}] {}", message.topic, printable(&message.payload)));
 
                 if !handle(subscription.connection(), &message, retries, &shutdown).await {
                     // Stopped before the message was handled: leave it unacknowledged, so a
@@ -189,4 +189,31 @@ pub async fn subscribe(
     console.info("Stopped the MQTT subscription.");
 
     Ok(0)
+}
+
+/// The payload as text, or a summary when it's binary (it would garble the terminal).
+fn printable(payload: &[u8]) -> String {
+    match std::str::from_utf8(payload) {
+        Ok(text)
+            if !text
+                .chars()
+                .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')) =>
+        {
+            text.to_owned()
+        }
+        _ => format!("<{} bytes of binary data>", payload.len()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::printable;
+
+    #[test]
+    fn binary_payloads_are_summarised() {
+        assert_eq!(printable(b"on\toff\n"), "on\toff\n");
+        assert_eq!(printable("21.5 \u{b0}C".as_bytes()), "21.5 \u{b0}C");
+        assert_eq!(printable(&[0, 1, 255]), "<3 bytes of binary data>");
+        assert_eq!(printable(b"\x1b[31mred"), "<8 bytes of binary data>");
+    }
 }

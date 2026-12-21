@@ -46,7 +46,8 @@ for Laravel (PHP). Built on [`rumqttc`](https://github.com/bytebeamio/rumqtt)'s 
 cargo add laravel-mqtt-rs
 ```
 
-Register the provider in `src/app.rs`:
+The crate is named `laravel-mqtt-rs` and imported as `laravel_mqtt`. Register the provider in
+`src/app.rs`:
 
 ```rust
 use laravel::Application;
@@ -62,6 +63,10 @@ Point it at your broker in `.env`:
 ```ini
 MQTT_HOST=127.0.0.1
 ```
+
+Without the provider, the `Mqtt` service, the commands and the `MqttConfig` section don't exist,
+and the framework reports that ("there's no `Mqtt` service", "unknown command `mqtt:publish`",
+or "config section `MqttConfig` isn't set").
 
 ## Publishing
 
@@ -87,7 +92,9 @@ mqtt.publish("orders/created", serde_json::to_vec(&order)?)
     .qos(QoS::ExactlyOnce)
     .content_type("application/json")
     .user_property("tenant", "acme")
-    .expires_in(Duration::from_secs(300))
+    .expires_in(Duration::from_secs(300)) // rounded up to whole seconds
+    .response_topic("orders/created/replies")
+    .correlation_data(order.id.to_be_bytes().to_vec())
     .await?;
 ```
 
@@ -120,9 +127,15 @@ To keep a request from waiting on the broker, queue the publish instead of await
 mqtt.publish("orders/created", payload).qos(QoS::AtLeastOnce).queue().await?;
 ```
 
-A queue worker runs it as a `PublishMqttMessage` job. A failed publish is retried: up to 5
-attempts in all, waiting 5 seconds, 30 seconds, then 2 minutes between them, before the job is
-recorded as failed. Binary payloads are supported.
+A queue worker (`laravel queue:work`) runs it as a `PublishMqttMessage` job. A publish that fails
+because the broker is unreachable or slow is retried: up to 5 attempts in all, waiting 5 seconds,
+30 seconds, then 2 minutes between them, before the job is recorded as failed. One the broker
+rejects (a reason code such as `NotAuthorized`), or that's larger than the broker accepts, fails
+at once, since sending it again wouldn't help. Binary payloads are supported.
+
+The topic, the QoS and the connection name are checked when you call `.queue()`; the broker's
+size limit is only known to the worker. A message expiry counts from when the message was queued,
+not from each attempt.
 
 ## Subscribing
 
@@ -147,15 +160,24 @@ pub async fn record_temperature(event: Event<MqttMessageReceived>) -> laravel::R
         return Ok(());
     }
 
-    let celsius: f64 = event.text().unwrap_or_default().parse()?;
     // `tracing` is the framework's logger: `cargo add tracing`.
+    let Some(celsius) = event.text().ok().and_then(|text| text.parse::<f64>().ok()) else {
+        // Log bad input instead of returning an error: see "Delivery guarantees" below.
+        tracing::warn!(topic = %event.topic, "not a temperature");
+        return Ok(());
+    };
     tracing::info!(topic = %event.topic, celsius, "measured");
 
     Ok(())
 }
 ```
 
-Use `#[listener(queued)]` to handle messages on your queue workers.
+Use `#[listener(queued)]` to handle messages on your queue workers (run `laravel queue:work`).
+
+`mqtt:subscribe` takes one or more topic filters, `--qos 0|1|2` (default `MQTT_QOS`),
+`--connection <name>` and `--retries <n>` (below). It prints each message's topic and payload;
+a binary payload is shown as its size. If the broker can't be reached when it starts, it exits
+with an error, so your process manager can restart it; once connected, it reconnects on its own.
 
 **Delivery guarantees.** A QoS 1 or 2 message is acknowledged to the broker only after its event
 has been dispatched, so if the process dies while handling it, a persistent session gets it
@@ -243,9 +265,10 @@ notification::to(&device).queue(DoorOpened { door: "back".into() }).await?;
 `MqttNotification` also takes `.topic(..)` to publish somewhere other than the notifiable's
 topic, `.retain(..)`, `.on(..)` for a named connection, MQTT 5 `.content_type(..)`,
 `.user_property(..)` and `.expires_in(..)`, and `MqttNotification::json(&value)?` for a JSON
-payload. Unset options use the connection's defaults. An invalid topic or QoS fails when the
-notification is built, not later on a queue worker. A queued notification whose publish fails is
-retried by the queue.
+payload (which also sets the content type to `application/json`). Unset options use the
+connection's defaults. An invalid topic, QoS or connection name fails when the notification is
+built, not later on a queue worker. A queued notification needs a running queue worker (and, as
+for any queued notification, `APP_KEY` set); if its publish fails, the queue retries it.
 
 In tests, `app.swap(Mqtt::fake())` records what notifications publish, and the framework's
 `notification::fake()` exposes the built message with `sent.message::<MqttChannel>()`.
@@ -259,7 +282,7 @@ In tests, `app.swap(Mqtt::fake())` records what notifications publish, and the f
 | `MQTT_USERNAME`, `MQTT_PASSWORD` | | |
 | `MQTT_CLIENT_ID` | random | For subscribers; publishes always use a random id |
 | `MQTT_TIMEOUT` | `10` | Seconds to wait for the broker, e.g. `0.5`. Must be more than 0 |
-| `MQTT_KEEPALIVE` | `60` | Seconds; at least 5 |
+| `MQTT_KEEPALIVE` | `60` | Seconds; 5 to 65535 |
 | `MQTT_QOS` | `0` | Default QoS: `0`, `1` or `2` |
 | `MQTT_RETAIN` | `false` | Default retain flag |
 | `MQTT_CLEAN_SESSION` | `true` | `false` keeps a subscriber's session; needs `MQTT_CLIENT_ID` |
@@ -295,16 +318,29 @@ connects with the same id. To spread messages across several workers, use a shar
 Add connections in code and select them with `.on(..)` or `--connection`:
 
 ```rust
-use laravel_mqtt::{ConnectionConfig, MqttConfig};
+use std::time::Duration;
+use laravel_mqtt::{ConnectionConfig, LastWill, MqttConfig, QoS};
 
 Application::configure().with_config(|config, _| {
     let mut factory = ConnectionConfig::new("factory.internal");
     factory.port = 8883;
     factory.tls = true;
+    factory.ca_file = Some("certs/factory-ca.pem".into());
+    factory.client_cert = Some("certs/client.pem".into());
+    factory.client_key = Some("certs/client.key".into());
+    factory.username = Some("line-1".into());
+    factory.password = Some(std::env::var("FACTORY_MQTT_PASSWORD").unwrap_or_default());
+    factory.qos = QoS::AtLeastOnce;
+    factory.keep_alive = Duration::from_secs(30);
+    factory.last_will = Some(LastWill::new("line/1/status", "offline"));
 
     config.section_mut::<MqttConfig>().connections.insert("factory".into(), factory);
 })
 ```
+
+Every field of `ConnectionConfig` matches one of the variables above; see its
+[API docs](https://docs.rs/laravel-mqtt-rs/latest/laravel_mqtt/struct.ConnectionConfig.html).
+Connections added in code are checked at boot like the default one.
 
 ```rust
 mqtt.publish("line/1/state", "running").on("factory").await?;
@@ -340,7 +376,8 @@ async fn the_light_goes_on(app: Application) {
 Available assertions: `assert_published`, `assert_published_payload`, `assert_published_where`,
 `assert_published_on` (a named connection), `assert_not_published`, `assert_published_count`,
 `assert_nothing_published`, `assert_queued`, `assert_queued_where`, `assert_nothing_queued` and
-`assert_subscribed`. A failing assertion lists what was published instead.
+`assert_subscribed`. A failing assertion lists what was published, queued or subscribed to
+instead.
 
 When your code runs inside the application (a request, command or job), the fake uses your MQTT
 configuration: connection defaults such as `MQTT_QOS` and `MQTT_RETAIN` apply, and an unknown
@@ -348,6 +385,13 @@ connection name fails, exactly as in production.
 
 To test code that subscribes, feed the fake messages with `mqtt.deliver(Message::new(topic, payload))`.
 Fake subscriptions receive the delivered messages that match their filters.
+
+## Logging
+
+Logs go through the framework's logger (`tracing`). `rumqttc` also logs, for example a warning
+for each message the broker rejects, which the crate already reports as an error. To hide its
+warnings, filter the `rumqttc` target in your logging configuration (for example
+`RUST_LOG=info,rumqttc=error`).
 
 ## Compared with `laravel-mqtt`
 

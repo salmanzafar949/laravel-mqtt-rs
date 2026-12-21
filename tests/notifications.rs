@@ -135,6 +135,38 @@ async fn a_notifiable_without_a_topic_is_skipped(app: Application) -> laravel::R
     Ok(())
 }
 
+/// A notification sent on a connection that isn't configured, which `check` must reject.
+pub struct OnUnknownConnection;
+
+#[notification]
+impl OnUnknownConnection {
+    #[via(MqttChannel)]
+    fn mqtt(&self, _device: &Device) -> MqttNotification {
+        MqttNotification::new("x").on("typo")
+    }
+}
+
+#[laravel::test(app = create_with_sync_queue)]
+async fn an_unknown_connection_fails_when_the_notification_is_sent_or_queued(app: Application) {
+    let mqtt = app.swap(Mqtt::fake());
+    let device = Device {
+        id: 12,
+        online: true,
+    };
+
+    let sent = notification::to(&device).send(OnUnknownConnection).await;
+    let error = sent.expect_err("an unknown connection must be rejected");
+    assert!(error.to_string().contains("typo"), "{error}");
+
+    let queued = notification::to(&device).queue(OnUnknownConnection).await;
+    assert!(
+        queued.is_err(),
+        "an unknown connection must be rejected when queued"
+    );
+
+    mqtt.assert_nothing_published();
+}
+
 #[laravel::test(app = create)]
 async fn an_invalid_message_fails_before_anything_is_sent(app: Application) {
     let mqtt = app.swap(Mqtt::fake());

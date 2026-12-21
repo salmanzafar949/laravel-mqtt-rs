@@ -395,3 +395,73 @@ async fn a_missing_topic_lists_each_published_topic_once(app: Application) -> la
 
     Ok(())
 }
+
+#[laravel::test]
+async fn an_invalid_port_host_or_keep_alive_stops_the_boot() {
+    for (key, value, expected) in [
+        ("MQTT_PORT", "0", "MQTT_PORT"),
+        ("MQTT_HOST", " ", "MQTT_HOST"),
+        ("MQTT_KEEPALIVE", "70000", "65535"),
+    ] {
+        let error = configure()
+            .with_envs([(key, value)])
+            .create()
+            .boot()
+            .await
+            .expect_err("boot should fail");
+
+        assert!(
+            error.to_string().contains(expected),
+            "{key}={value}: {error}"
+        );
+    }
+}
+
+#[laravel::test]
+async fn errors_for_a_connection_set_in_code_name_its_fields() {
+    let error = configure()
+        .with_config(|config, _| {
+            let mut factory = ConnectionConfig::new("factory.internal");
+            factory.keep_alive = Duration::from_secs(1);
+            config
+                .section_mut::<MqttConfig>()
+                .connections
+                .insert("factory".into(), factory);
+        })
+        .create()
+        .boot()
+        .await
+        .expect_err("boot should fail");
+
+    let error = error.to_string();
+    assert!(error.contains("factory"), "{error}");
+    assert!(error.contains("`keep_alive`"), "{error}");
+}
+
+fn failure_message(assertion: impl FnOnce()) -> String {
+    let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(assertion))
+        .expect_err("the assertion should fail");
+
+    failure
+        .downcast_ref::<String>()
+        .cloned()
+        .unwrap_or_default()
+}
+
+#[laravel::test(app = create)]
+async fn failing_assertions_show_what_happened(app: Application) -> laravel::Result<()> {
+    let mqtt = app.swap(Mqtt::fake());
+    mqtt.publish("lights/hall", "on").await?;
+    let subscription = mqtt.subscribe(["sensors/#", "alarms/+"]).await?;
+
+    let message = failure_message(|| mqtt.assert_published_payload("lights/hall", "off"));
+    assert!(message.contains("\"off\""), "{message}");
+    assert!(message.contains("\"on\""), "{message}");
+
+    let message = failure_message(|| mqtt.assert_subscribed("doors/#"));
+    assert!(message.contains("sensors/#"), "{message}");
+    assert!(message.contains("alarms/+"), "{message}");
+
+    subscription.disconnect().await;
+    Ok(())
+}

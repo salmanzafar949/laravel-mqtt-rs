@@ -20,6 +20,8 @@ const MAX_PACKET_SIZE: u32 = 268_435_460;
 
 /// Keep-alive intervals below this make rumqttc panic.
 const MIN_KEEP_ALIVE: Duration = Duration::from_secs(5);
+/// MQTT carries the keep-alive interval in 16 bits.
+const MAX_KEEP_ALIVE: Duration = Duration::from_secs(65_535);
 
 /// Messages a connection may have in flight. Publishes send one; subscribers only acknowledge.
 const OUTGOING_INFLIGHT: u16 = 16;
@@ -151,13 +153,13 @@ impl MqttConfig {
             .map(|connection| (name, connection))
             .ok_or_else(|| {
                 let hint = if name == self.default {
-                    " Check MQTT_CONNECTION."
+                    " (check MQTT_CONNECTION)"
                 } else {
                     ""
                 };
 
                 Error::msg(format!(
-                    "the MQTT connection `{name}` isn't configured.{hint}"
+                    "the MQTT connection `{name}` isn't configured{hint}"
                 ))
             })
     }
@@ -316,22 +318,37 @@ impl ConnectionConfig {
     }
 
     fn validate(&self) -> Result<()> {
+        if self.host.trim().is_empty() {
+            return Err(Error::msg("the host (`host`, MQTT_HOST) is empty"));
+        }
+
+        if self.port == 0 {
+            return Err(Error::msg("the port (`port`, MQTT_PORT) can't be 0"));
+        }
+
         if self.timeout.is_zero() {
             return Err(Error::msg(
-                "the timeout (MQTT_TIMEOUT) must be more than 0 seconds",
+                "the timeout (`timeout`, MQTT_TIMEOUT) must be more than 0 seconds",
             ));
         }
 
         if self.keep_alive < MIN_KEEP_ALIVE {
             return Err(Error::msg(format!(
-                "the keep-alive interval (MQTT_KEEPALIVE) must be at least {} seconds",
+                "the keep-alive interval (`keep_alive`, MQTT_KEEPALIVE) must be at least {} seconds",
                 MIN_KEEP_ALIVE.as_secs()
+            )));
+        }
+
+        if self.keep_alive > MAX_KEEP_ALIVE {
+            return Err(Error::msg(format!(
+                "the keep-alive interval (`keep_alive`, MQTT_KEEPALIVE) can be at most {} seconds, MQTT's limit",
+                MAX_KEEP_ALIVE.as_secs()
             )));
         }
 
         if self.client_cert.is_some() != self.client_key.is_some() {
             return Err(Error::msg(
-                "a client certificate needs a private key, and the other way round",
+                "mutual TLS needs both a client certificate (`client_cert`, MQTT_LOCAL_CERT) and its private key (`client_key`, MQTT_LOCAL_PK)",
             ));
         }
 
@@ -342,12 +359,13 @@ impl ConnectionConfig {
         }
 
         if let Some(will) = &self.last_will {
-            validate_topic(&will.topic)?;
+            validate_topic(&will.topic)
+                .map_err(|error| Error::msg(format!("the Last Will topic: {error}")))?;
         }
 
         if !self.clean_session && self.client_id.is_none() {
             return Err(Error::msg(
-                "a persistent session (MQTT_CLEAN_SESSION=false) needs a fixed MQTT_CLIENT_ID",
+                "a persistent session (`clean_session = false`, MQTT_CLEAN_SESSION=false) needs a fixed client id (`client_id`, MQTT_CLIENT_ID)",
             ));
         }
 

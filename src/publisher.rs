@@ -35,7 +35,7 @@ use rumqttc::v5::{AsyncClient, Event, EventLoop};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, oneshot, watch};
 use tokio::time::Instant;
 
-use crate::connection::{Outbound, connection_failed, random_client_id, rejected};
+use crate::connection::{Outbound, connection_failed, random_client_id, refused, rejected};
 use crate::{ConnectionConfig, QoS};
 
 /// Publishes a connection may have unacknowledged at once (the broker may allow fewer).
@@ -263,7 +263,7 @@ impl Link {
             let size = packet.size();
 
             if size > max as usize {
-                return Sent::Done(Err(Error::msg(format!(
+                return Sent::Done(Err(refused(format!(
                     "the MQTT message on `{topic}` is {size} bytes, but the broker at {} accepts at most {max}",
                     self.shared.broker
                 ))));

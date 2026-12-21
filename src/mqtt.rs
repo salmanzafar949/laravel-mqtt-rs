@@ -130,7 +130,28 @@ impl Mqtt {
     #[track_caller]
     pub fn assert_published_payload(&self, topic: &str, payload: impl AsRef<[u8]>) {
         let payload = payload.as_ref();
-        self.assert_published_where(topic, |message| message.payload.as_ref() == payload);
+        let records = lock(&self.recorder().published);
+        let on_topic: Vec<&Message> = records
+            .iter()
+            .map(|record| &record.message)
+            .filter(|message| message.topic == topic)
+            .collect();
+
+        if !on_topic.is_empty() && !on_topic.iter().any(|m| m.payload.as_ref() == payload) {
+            let payloads: Vec<String> = on_topic
+                .iter()
+                .map(|m| format!("{:?}", String::from_utf8_lossy(&m.payload)))
+                .collect();
+            panic!(
+                "no MQTT message published to `{topic}` had the payload {:?}; payloads published there: {}",
+                String::from_utf8_lossy(payload),
+                payloads.join(", ")
+            );
+        }
+
+        assert_recorded(&records, "published", topic, |message| {
+            message.payload.as_ref() == payload
+        });
     }
 
     /// Assert a message published to `topic` satisfies `check`.
@@ -217,11 +238,27 @@ impl Mqtt {
     #[track_caller]
     pub fn assert_subscribed(&self, filter: &str) {
         let subscriptions = lock(&self.recorder().subscriptions);
-        assert!(
-            subscriptions
-                .iter()
-                .any(|(_, filters)| filters.iter().any(|f| f == filter)),
-            "no MQTT subscription to `{filter}` was made"
+        let mut made: Vec<&str> = subscriptions
+            .iter()
+            .flat_map(|(_, filters)| filters.iter().map(String::as_str))
+            .collect();
+
+        if made.contains(&filter) {
+            return;
+        }
+
+        made.sort_unstable();
+        made.dedup();
+
+        if made.is_empty() {
+            panic!(
+                "no MQTT subscription to `{filter}` was made; no subscriptions were made at all"
+            );
+        }
+
+        panic!(
+            "no MQTT subscription to `{filter}` was made; subscriptions were made to: {}",
+            made.join(", ")
         );
     }
 }
@@ -592,7 +629,7 @@ struct Record {
 }
 
 /// The application's MQTT configuration, when running inside an application.
-fn app_config() -> Option<MqttConfig> {
+pub(crate) fn app_config() -> Option<MqttConfig> {
     laravel::context::Context::current()?;
 
     laravel::config().get::<MqttConfig>().cloned()
